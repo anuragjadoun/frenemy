@@ -1,5 +1,6 @@
-import { ArrowRight, Crosshair, QrCode, Settings } from 'lucide-react';
-import { useEffect } from 'react';
+import { ArrowRight, Crosshair, Settings } from 'lucide-react';
+import { FormEvent, useEffect, useState } from 'react';
+import { sanitizeRoomCode } from '../lib/network';
 import { sound } from '../lib/sound';
 import { BrandLogo } from './BrandLogo';
 import { InstallAppRow } from './InstallAppRow';
@@ -8,22 +9,40 @@ interface HomeScreenProps {
   nickname: string;
   onNicknameChange: (value: string) => void;
   onCreateRoom: () => void;
-  onJoinWifiRoom: () => void;
+  onJoinRoom: (roomCode: string) => void;
   onPracticeMode: () => void;
   onOpenSettings: () => void;
+  isCreatingRoom?: boolean;
+  isJoiningRoom?: boolean;
   errorMessage: string | null;
+  errorRef?: string | null;
 }
 
 export function HomeScreen({
   nickname,
   onNicknameChange,
   onCreateRoom,
-  onJoinWifiRoom,
+  onJoinRoom,
   onPracticeMode,
   onOpenSettings,
+  isCreatingRoom = false,
+  isJoiningRoom = false,
   errorMessage,
+  errorRef = null,
 }: HomeScreenProps) {
+  const [joinCode, setJoinCode] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      const param = new URLSearchParams(window.location.search).get('room');
+      return param ? sanitizeRoomCode(param) : '';
+    } catch {
+      return '';
+    }
+  });
+
   const cleanName = nickname.trim();
+  const busy = isCreatingRoom || isJoiningRoom;
+  const canJoin = joinCode.length === 4 && !busy;
 
   useEffect(() => {
     const unlock = () => sound.unlock();
@@ -34,6 +53,13 @@ export function HomeScreen({
       window.removeEventListener('touchstart', unlock);
     };
   }, []);
+
+  const handleJoinSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!canJoin) return;
+    sound.unlock();
+    onJoinRoom(joinCode);
+  };
 
   return (
     <div className="safe-top safe-bottom safe-x flex min-h-[100dvh] w-full max-w-full flex-col overflow-x-hidden bg-[#FAFAFB] text-[#0D0D0F]">
@@ -62,8 +88,8 @@ export function HomeScreen({
               Laser tag with your phone camera.
             </h1>
             <p className="mt-3 w-full break-words text-[15px] leading-relaxed text-[#5D6068]">
-              Connect friends directly on the same Wi-Fi with a quick QR scan.
-              No internet server, no sign-up, no extra gadgets needed.
+              Share a 4-letter room code to play live with friends.
+              No sign-up, no database, no extra gadgets needed.
             </p>
           </div>
 
@@ -91,34 +117,65 @@ export function HomeScreen({
 
             <button
               type="button"
+              disabled={busy}
               onClick={() => {
                 sound.unlock();
                 onCreateRoom();
               }}
-              className="flex h-13 w-full max-w-full items-center justify-center gap-2 rounded-[6px] bg-[#0D0D0F] px-5 text-[15px] font-bold text-white transition-transform hover:bg-[#1E1E22] active:scale-[0.985]"
+              className="flex h-13 w-full max-w-full items-center justify-center gap-2 rounded-[6px] bg-[#0D0D0F] px-5 text-[15px] font-bold text-white transition-transform hover:bg-[#1E1E22] active:scale-[0.985] disabled:cursor-not-allowed disabled:bg-[#5D6068]"
             >
-              <span>Create Wi-Fi Room</span>
-              <ArrowRight className="h-4 w-4 shrink-0" strokeWidth={2.2} />
+              <span>{isCreatingRoom ? 'Creating room...' : 'Create Room'}</span>
+              {!isCreatingRoom && (
+                <ArrowRight className="h-4 w-4 shrink-0" strokeWidth={2.2} />
+              )}
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                sound.unlock();
-                onJoinWifiRoom();
-              }}
-              className="flex h-12 w-full max-w-full items-center justify-center gap-2 rounded-[6px] border border-[#0D0D0F] bg-transparent px-5 text-[15px] font-bold text-[#0D0D0F] transition-colors hover:bg-[#0D0D0F] hover:text-white active:scale-[0.985]"
+            {/* Flat Room Code Join Row */}
+            <form
+              onSubmit={handleJoinSubmit}
+              className="w-full min-w-0 max-w-full border-t border-[#E5E6EA] pt-5"
             >
-              <QrCode className="h-4 w-4 shrink-0" strokeWidth={2} />
-              <span>Join Wi-Fi Room</span>
-            </button>
+              <label
+                htmlFor="join-room-code"
+                className="block text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase"
+              >
+                Have a room code
+              </label>
+              <div className="mt-1.5 flex w-full min-w-0 items-center gap-3">
+                <input
+                  id="join-room-code"
+                  type="text"
+                  inputMode="text"
+                  autoCapitalize="characters"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  maxLength={4}
+                  value={joinCode}
+                  onChange={(e) => setJoinCode(sanitizeRoomCode(e.target.value))}
+                  placeholder="ABCD"
+                  className="h-12 min-w-0 flex-1 rounded-none border-0 border-b border-[#C8CBD2] bg-transparent px-0 py-2 font-mono text-[20px] font-bold tracking-[0.26em] text-[#0D0D0F] uppercase placeholder:tracking-[0.26em] placeholder:text-[#B9BCC4] transition-colors focus:border-[#0D0D0F] focus:outline-none tabular-nums"
+                />
+                <button
+                  type="submit"
+                  disabled={!canJoin}
+                  className="h-12 shrink-0 rounded-[6px] border border-[#0D0D0F] bg-transparent px-5 text-[14px] font-bold text-[#0D0D0F] transition-colors hover:bg-[#0D0D0F] hover:text-white active:scale-[0.985] disabled:cursor-not-allowed disabled:border-[#D3D6DC] disabled:text-[#9A9DA6] disabled:hover:bg-transparent disabled:hover:text-[#9A9DA6]"
+                >
+                  {isJoiningRoom ? 'Joining room...' : 'Join'}
+                </button>
+              </div>
+            </form>
 
             {errorMessage && (
               <p
                 className="w-full break-words text-sm font-medium leading-relaxed text-[#C81E2B]"
                 role="alert"
               >
-                {errorMessage}
+                <span>{errorMessage}</span>
+                {errorRef && (
+                  <span className="ml-1.5 inline-block font-mono text-[11px] font-normal text-[#8B8E96]">
+                    Ref: {errorRef}
+                  </span>
+                )}
               </p>
             )}
 

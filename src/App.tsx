@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { GameScreen } from './components/GameScreen';
 import { HomeScreen } from './components/HomeScreen';
-import { LanJoinView } from './components/LanJoinView';
 import { LobbyScreen } from './components/LobbyScreen';
 import { ResultsScreen } from './components/ResultsScreen';
 import { SettingsModal } from './components/SettingsModal';
@@ -20,6 +19,7 @@ import {
 import { sound } from './lib/sound';
 import {
   getOrCreatePlayerId,
+  loadActiveRoom,
   loadLastShirtColor,
   loadLocalSettings,
   loadNickname,
@@ -84,20 +84,16 @@ export default function App() {
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  // Room & LAN pairing state
+  // Room & PeerJS state
   const [room, setRoom] = useState<RoomState | null>(null);
   const [isHost, setIsHost] = useState(false);
   const [selfQuality, setSelfQuality] = useState<ConnectionQuality>('good');
   const [connectionMode] = useState<ConnectionMode>(() => getConnectionMode());
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorRef, setErrorRef] = useState<string | null>(null);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
-  const [lanJoinOpen, setLanJoinOpen] = useState(false);
-  const [lanJoinError, setLanJoinError] = useState<string | null>(null);
-  const [pairSuccessTick, setPairSuccessTick] = useState(0);
-  const [pairError, setPairError] = useState<{
-    pairId: string;
-    message: string;
-  } | null>(null);
+  const [isCreatingRoom, setIsCreatingRoom] = useState(false);
+  const [isJoiningRoom, setIsJoiningRoom] = useState(false);
 
   // Active hit proof & disputes
   const [activeHitProof, setActiveHitProof] = useState<HitProof | null>(null);
@@ -196,9 +192,8 @@ export default function App() {
     setSelfQuality('good');
     setActiveHitProof(null);
     setDisputeAlerts([]);
-    setLanJoinOpen(false);
-    setLanJoinError(null);
-    setPairError(null);
+    setIsCreatingRoom(false);
+    setIsJoiningRoom(false);
     hitHistoryRef.current.clear();
     saveActiveRoom(null);
   }, []);
@@ -367,6 +362,7 @@ export default function App() {
 
         // Returning player (auto-rejoin or reconnect after signal drop)
         if (existingIdx >= 0) {
+          const existingPlayer = current.players[existingIdx];
           host.bindPlayer(msg.playerId, conn);
           const updatedPlayers = current.players.map((p, idx) =>
             idx === existingIdx
@@ -394,7 +390,10 @@ export default function App() {
             state: next,
             rejoined: true,
           });
-          host.broadcast({ type: 'STATE_SYNC', state: next }, msg.playerId);
+          // Skip redundant broadcast if this was just a duplicate resend from an already-online player
+          if (!existingPlayer.connected || msg.type === 'REJOIN') {
+            host.broadcast({ type: 'STATE_SYNC', state: next }, msg.playerId);
+          }
           return;
         }
 
@@ -412,7 +411,7 @@ export default function App() {
           host.sendToConn(conn, {
             type: 'JOIN_REJECTED',
             reason: 'room_full',
-            message: 'This room is full (max 8 players).',
+            message: `This room is full (max ${MAX_PLAYERS} players).`,
           });
           return;
         }
@@ -552,10 +551,11 @@ export default function App() {
           return p;
         });
 
+        const lightHit: HitProof = { ...hit, snapshotDataUrl: undefined };
         const next: RoomState = {
           ...current,
           players: updatedPlayers,
-          lastHit: hit,
+          lastHit: lightHit,
           lastSyncAt: Date.now(),
         };
 
@@ -611,9 +611,10 @@ export default function App() {
     (attemptCode?: string) => {
       sound.unlock();
       setErrorMessage(null);
+      setErrorRef(null);
       setNoticeMessage(null);
-      setPairError(null);
-      setLanJoinOpen(false);
+      setIsJoiningRoom(false);
+      setIsCreatingRoom(true);
 
       const cleanName = nicknameRef.current.trim() || 'Player 1';
       saveNickname(cleanName);
@@ -659,17 +660,21 @@ export default function App() {
         code,
         {
           onReady: (openedCode) => {
+            setIsCreatingRoom(false);
             roomRef.current = { ...initialRoom, roomCode: openedCode };
             setRoom(roomRef.current);
             setIsHost(true);
             setErrorMessage(null);
+            setErrorRef(null);
             setNoticeMessage(null);
             saveActiveRoom(openedCode);
             navigateTo('lobby');
           },
-          onError: (friendlyMessage) => {
+          onError: (friendlyMessage, _retryable, refCode) => {
+            setIsCreatingRoom(false);
             if (screenRef.current === 'home') {
               setErrorMessage(friendlyMessage);
+              setErrorRef(refCode ?? null);
             } else {
               setNoticeMessage(friendlyMessage);
             }
@@ -689,13 +694,6 @@ export default function App() {
                   : p
               ),
             });
-          },
-          onPeerPaired: () => {
-            setPairError(null);
-            setPairSuccessTick((prev) => prev + 1);
-          },
-          onPairFailed: (pairId, friendlyMessage) => {
-            setPairError({ pairId, message: friendlyMessage });
           },
         },
         selfId,
@@ -720,9 +718,9 @@ export default function App() {
     (msg: HostToClientMessage) => {
       switch (msg.type) {
         case 'JOIN_ACCEPTED': {
-          setLanJoinOpen(false);
-          setLanJoinError(null);
+          setIsJoiningRoom(false);
           setErrorMessage(null);
+          setErrorRef(null);
           setNoticeMessage(null);
           setIsHost(false);
           roomRef.current = msg.state;
@@ -739,8 +737,9 @@ export default function App() {
           break;
         }
         case 'JOIN_REJECTED': {
-          setLanJoinError(msg.message);
+          setIsJoiningRoom(false);
           setErrorMessage(msg.message);
+          setErrorRef(msg.reason);
           teardownNetwork(false);
           break;
         }
@@ -796,108 +795,79 @@ export default function App() {
     [navigateTo, selfId, showHitProofTemporarily, teardownNetwork]
   );
 
-  const createFreshClientSession = useCallback(() => {
-    if (clientSessionRef.current) {
-      clientSessionRef.current.destroy();
-      clientSessionRef.current = null;
-    }
-
-    const cleanName = nicknameRef.current.trim() || 'Player';
-    const savedColor = loadLastShirtColor();
-
-    const session = new AimClientSession('LAN', selfId, {
-      onStatus: () => {},
-      onQuality: (quality) => {
-        setSelfQuality(quality);
-      },
-      onConnected: (isRejoin) => {
-        if (isRejoin) {
-          session.send({
-            type: 'REJOIN',
-            playerId: selfId,
-            nickname: cleanName,
-          });
-        } else {
-          session.send({
-            type: 'JOIN',
-            playerId: selfId,
-            nickname: cleanName,
-            colorHex: savedColor?.colorHex ?? null,
-            hsv: savedColor?.hsv ?? null,
-          });
-        }
-      },
-      onMessage: (msg) => {
-        handleClientMessage(msg);
-      },
-      onFailed: (friendlyMessage) => {
-        setLanJoinError(friendlyMessage);
-      },
-    });
-
-    clientSessionRef.current = session;
-    return session;
-  }, [handleClientMessage, selfId]);
-
-  const handleOpenJoinWifiRoom = useCallback(() => {
-    sound.unlock();
-    const cleanName = nicknameRef.current.trim() || 'Player';
-    saveNickname(cleanName);
-    setNicknameState(cleanName);
-    setErrorMessage(null);
-    setLanJoinError(null);
-    createFreshClientSession();
-    setLanJoinOpen(true);
-  }, [createFreshClientSession]);
-
-  const handleOfferScanned = useCallback(
-    async (offerCode: string) => {
-      setLanJoinError(null);
-      const session = clientSessionRef.current ?? createFreshClientSession();
-      return session.acceptLanOfferAndCreateAnswer(offerCode);
-    },
-    [createFreshClientSession]
-  );
-
-  const handleResetLanJoin = useCallback(() => {
-    setLanJoinError(null);
-    createFreshClientSession();
-  }, [createFreshClientSession]);
-
-  const handleCancelLanJoin = useCallback(() => {
-    if (clientSessionRef.current) {
-      clientSessionRef.current.destroy();
-      clientSessionRef.current = null;
-    }
-    setLanJoinError(null);
-    setLanJoinOpen(false);
-  }, []);
-
-  const handleCreateLanOffer = useCallback(async () => {
-    const host = hostSessionRef.current;
-    if (!host) {
-      throw new Error('Room is not ready yet.');
-    }
-    setPairError(null);
-    return host.createLanOffer();
-  }, []);
-
-  const handleAcceptLanAnswer = useCallback(
-    async (pairId: string, answerCode: string) => {
-      const host = hostSessionRef.current;
-      if (!host) {
-        return { ok: false as const, error: 'Room is not ready yet.' };
+  const handleJoinRoom = useCallback(
+    (rawCode: string) => {
+      sound.unlock();
+      const code = sanitizeRoomCode(rawCode);
+      if (code.length !== 4) {
+        setErrorMessage('Enter a valid 4-character room code.');
+        setErrorRef('invalid-code');
+        return;
       }
-      setPairError(null);
-      return host.acceptLanAnswer(pairId, answerCode);
-    },
-    []
-  );
 
-  const handleCancelLanOffer = useCallback((pairId?: string) => {
-    setPairError(null);
-    hostSessionRef.current?.cancelPendingOffer(pairId);
-  }, []);
+      const cleanName = nicknameRef.current.trim() || 'Player';
+      saveNickname(cleanName);
+      setNicknameState(cleanName);
+      setErrorMessage(null);
+      setErrorRef(null);
+      setNoticeMessage(null);
+      setIsCreatingRoom(false);
+      setIsJoiningRoom(true);
+
+      if (hostSessionRef.current) {
+        hostSessionRef.current.destroy(false);
+        hostSessionRef.current = null;
+      }
+      if (clientSessionRef.current) {
+        clientSessionRef.current.destroy();
+        clientSessionRef.current = null;
+      }
+
+      const savedColor = loadLastShirtColor();
+      const canRejoin = loadActiveRoom() === code;
+
+      const session = new AimClientSession(
+        code,
+        selfId,
+        {
+          onStatus: () => {},
+          onQuality: (quality) => {
+            setSelfQuality(quality);
+          },
+          onConnected: (isRejoin) => {
+            if (isRejoin) {
+              session.send({
+                type: 'REJOIN',
+                playerId: selfId,
+                nickname: cleanName,
+              });
+            } else {
+              session.send({
+                type: 'JOIN',
+                playerId: selfId,
+                nickname: cleanName,
+                colorHex: savedColor?.colorHex ?? null,
+                hsv: savedColor?.hsv ?? null,
+              });
+            }
+          },
+          onMessage: (msg) => {
+            handleClientMessage(msg);
+          },
+          onFailed: (friendlyMessage, refCode) => {
+            setIsJoiningRoom(false);
+            setErrorMessage(friendlyMessage);
+            setErrorRef(refCode ?? null);
+          },
+        },
+        canRejoin
+      );
+
+      clientSessionRef.current = session;
+      session.start();
+    },
+    [handleClientMessage, selfId]
+  );
 
   // ---------------------------------------------------------------------------
   // Shared Player / Host Actions
@@ -1204,27 +1174,21 @@ export default function App() {
 
   return (
     <>
-      {screen === 'home' && !lanJoinOpen && (
+      {screen === 'home' && (
         <HomeScreen
           nickname={nickname}
           onNicknameChange={handleNicknameChange}
           onCreateRoom={() => handleCreateRoom()}
-          onJoinWifiRoom={handleOpenJoinWifiRoom}
+          onJoinRoom={handleJoinRoom}
           onPracticeMode={() => {
             sound.unlock();
             navigateTo('practice');
           }}
           onOpenSettings={() => setSettingsOpen(true)}
+          isCreatingRoom={isCreatingRoom}
+          isJoiningRoom={isJoiningRoom}
           errorMessage={errorMessage}
-        />
-      )}
-
-      {screen === 'home' && lanJoinOpen && (
-        <LanJoinView
-          onOfferScanned={handleOfferScanned}
-          onResetAttempt={handleResetLanJoin}
-          onCancel={handleCancelLanJoin}
-          connectionError={lanJoinError}
+          errorRef={errorRef}
         />
       )}
 
@@ -1240,11 +1204,6 @@ export default function App() {
           onStartMatch={handleStartMatch}
           onLeaveRoom={handleLeaveToHome}
           noticeMessage={noticeMessage}
-          onCreateLanOffer={handleCreateLanOffer}
-          onAcceptLanAnswer={handleAcceptLanAnswer}
-          onCancelLanOffer={handleCancelLanOffer}
-          pairSuccessTick={pairSuccessTick}
-          pairError={pairError}
         />
       )}
 

@@ -139,7 +139,7 @@ export const DEFAULT_NETWORK_CONFIG: AdvancedNetworkConfig = {
   peerSecure: true,
 };
 
-export const MAX_PLAYERS = 8;
+export const MAX_PLAYERS = 12;
 export const MAG_SIZE = 8;
 export const RELOAD_DURATION_MS = 1200;
 export const FIRE_COOLDOWN_MS = 450;
