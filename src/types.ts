@@ -113,7 +113,7 @@ export interface AdvancedNetworkConfig {
 
 export const DEFAULT_MATCH_SETTINGS: MatchSettings = {
   maxHp: 100,
-  damagePerHit: 25,
+  damagePerHit: 5,
   durationSec: 180,
   respawnEnabled: false,
   respawnDelaySec: 5,
@@ -125,7 +125,7 @@ export const DEFAULT_LOCAL_SETTINGS: LocalSettings = {
   leftHanded: false,
   hitFxEnabled: true,
   defaultMaxHp: 100,
-  defaultDamage: 25,
+  defaultDamage: 5,
   defaultDurationSec: 180,
 };
 
@@ -140,9 +140,9 @@ export const DEFAULT_NETWORK_CONFIG: AdvancedNetworkConfig = {
 };
 
 export const MAX_PLAYERS = 12;
-export const MAG_SIZE = 8;
-export const RELOAD_DURATION_MS = 1200;
-export const FIRE_COOLDOWN_MS = 450;
+export const MAG_SIZE = 20;
+export const RELOAD_DURATION_MS = 800;
+export const FIRE_COOLDOWN_MS = 110;
 
 // ---------------------------------------------------------------------------
 // Strict Client -> Host Message Protocol
@@ -176,6 +176,7 @@ export interface MsgHitClaim {
   playerId: string;
   targetId: string;
   timestamp: number;
+  shotId?: string;
   snapshotDataUrl?: string;
 }
 

@@ -27,7 +27,7 @@ interface LobbyScreenProps {
 }
 
 const HP_OPTIONS = [50, 75, 100, 150];
-const DAMAGE_OPTIONS = [10, 20, 25, 34, 50];
+const DAMAGE_OPTIONS = [5, 10, 15, 20, 25];
 const DURATION_OPTIONS: { label: string; value: MatchDurationOption }[] = [
   { label: '1m', value: 60 },
   { label: '3m', value: 180 },

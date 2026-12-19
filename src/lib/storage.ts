@@ -78,11 +78,20 @@ export function saveNickname(nickname: string): void {
 }
 
 export function loadLocalSettings(): LocalSettings {
-  const raw = safeGet(getLocalStorage(), KEYS.localSettings);
-  if (!raw) return { ...DEFAULT_LOCAL_SETTINGS };
+  const storage = getLocalStorage();
+  const migrated = safeGet(storage, 'frenemy_dmg_v2_migrated');
+  const raw = safeGet(storage, KEYS.localSettings);
+  if (!raw) {
+    if (!migrated) safeSet(storage, 'frenemy_dmg_v2_migrated', '1');
+    return { ...DEFAULT_LOCAL_SETTINGS };
+  }
   try {
     const parsed = JSON.parse(raw) as Partial<LocalSettings>;
-    return {
+    const defaultDamage =
+      typeof parsed.defaultDamage === 'number' && parsed.defaultDamage >= 5
+        ? parsed.defaultDamage
+        : DEFAULT_LOCAL_SETTINGS.defaultDamage;
+    const loaded: LocalSettings = {
       muted: Boolean(parsed.muted),
       leftHanded: Boolean(parsed.leftHanded),
       hitFxEnabled:
@@ -93,10 +102,7 @@ export function loadLocalSettings(): LocalSettings {
         typeof parsed.defaultMaxHp === 'number' && parsed.defaultMaxHp >= 25
           ? parsed.defaultMaxHp
           : DEFAULT_LOCAL_SETTINGS.defaultMaxHp,
-      defaultDamage:
-        typeof parsed.defaultDamage === 'number' && parsed.defaultDamage >= 5
-          ? parsed.defaultDamage
-          : DEFAULT_LOCAL_SETTINGS.defaultDamage,
+      defaultDamage,
       defaultDurationSec:
         parsed.defaultDurationSec === 0 ||
         parsed.defaultDurationSec === 60 ||
@@ -105,7 +111,14 @@ export function loadLocalSettings(): LocalSettings {
           ? parsed.defaultDurationSec
           : DEFAULT_LOCAL_SETTINGS.defaultDurationSec,
     };
+    if (!migrated) {
+      loaded.defaultDamage = 5;
+      safeSet(storage, KEYS.localSettings, JSON.stringify(loaded));
+      safeSet(storage, 'frenemy_dmg_v2_migrated', '1');
+    }
+    return loaded;
   } catch {
+    if (!migrated) safeSet(storage, 'frenemy_dmg_v2_migrated', '1');
     return { ...DEFAULT_LOCAL_SETTINGS };
   }
 }

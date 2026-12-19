@@ -26,7 +26,7 @@ class SoundEngine {
   setMuted(muted: boolean): void {
     this.muted = muted;
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setValueAtTime(muted ? 0 : 0.96, this.ctx.currentTime);
+      this.masterGain.gain.setValueAtTime(muted ? 0 : 0.88, this.ctx.currentTime);
     }
   }
 
@@ -60,14 +60,14 @@ class SoundEngine {
 
   private buildMasterBus(ctx: AudioContext): void {
     const compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.setValueAtTime(-14, ctx.currentTime);
-    compressor.knee.setValueAtTime(12, ctx.currentTime);
-    compressor.ratio.setValueAtTime(6, ctx.currentTime);
+    compressor.threshold.setValueAtTime(-18, ctx.currentTime);
+    compressor.knee.setValueAtTime(10, ctx.currentTime);
+    compressor.ratio.setValueAtTime(8, ctx.currentTime);
     compressor.attack.setValueAtTime(0.002, ctx.currentTime);
-    compressor.release.setValueAtTime(0.12, ctx.currentTime);
+    compressor.release.setValueAtTime(0.09, ctx.currentTime);
 
     const masterGain = ctx.createGain();
-    masterGain.gain.setValueAtTime(this.muted ? 0 : 0.96, ctx.currentTime);
+    masterGain.gain.setValueAtTime(this.muted ? 0 : 0.88, ctx.currentTime);
 
     compressor.connect(masterGain);
     masterGain.connect(ctx.destination);
@@ -206,8 +206,8 @@ class SoundEngine {
     const snapShaper = this.createSoftClip(ctx, true);
     const snapGain = ctx.createGain();
     snapGain.gain.setValueAtTime(0.001, now);
-    snapGain.gain.linearRampToValueAtTime(0.92, now + 0.0015);
-    snapGain.gain.exponentialRampToValueAtTime(0.001, now + 0.02);
+    snapGain.gain.linearRampToValueAtTime(0.84, now + 0.0015);
+    snapGain.gain.exponentialRampToValueAtTime(0.001, now + 0.016);
 
     snap.connect(snapFilter);
     snapFilter.connect(snapShelf);
@@ -215,72 +215,72 @@ class SoundEngine {
     snapShaper.connect(snapGain);
     snapGain.connect(out);
     if (this.reverbNode) snapGain.connect(this.reverbNode);
-    snap.start(now, Math.random() * 0.2, 0.03);
+    snap.start(now, Math.random() * 0.2, 0.024);
 
-    // Layer 2 — Chamber Blast / Mid Body (0–160 ms)
+    // Layer 2 — Chamber Blast / Mid Body (tightened for clean rapid fire)
     const blast = ctx.createBufferSource();
     blast.buffer = this.pinkNoiseBuffer;
     const blastFilter = ctx.createBiquadFilter();
     blastFilter.type = 'lowpass';
-    blastFilter.Q.setValueAtTime(2.4, now);
+    blastFilter.Q.setValueAtTime(2.2, now);
     blastFilter.frequency.setValueAtTime(3800 * j, now);
-    blastFilter.frequency.exponentialRampToValueAtTime(280 * j, now + 0.155);
+    blastFilter.frequency.exponentialRampToValueAtTime(310 * j, now + 0.11);
 
     const blastShaper = this.createSoftClip(ctx, false);
     const blastGain = ctx.createGain();
     blastGain.gain.setValueAtTime(0.001, now);
-    blastGain.gain.linearRampToValueAtTime(0.95, now + 0.0025);
-    blastGain.gain.exponentialRampToValueAtTime(0.001, now + 0.165);
+    blastGain.gain.linearRampToValueAtTime(0.78, now + 0.0025);
+    blastGain.gain.exponentialRampToValueAtTime(0.001, now + 0.115);
 
     blast.connect(blastFilter);
     blastFilter.connect(blastShaper);
     blastShaper.connect(blastGain);
     blastGain.connect(out);
     if (this.reverbNode) blastGain.connect(this.reverbNode);
-    blast.start(now, Math.random() * 0.18, 0.19);
+    blast.start(now, Math.random() * 0.18, 0.13);
 
-    // Layer 3 — Sub-Bass Chest Thump (0–110 ms)
+    // Layer 3 — Sub-Bass Chest Thump (tightened for rapid overlapping shots)
     const tri = ctx.createOscillator();
     tri.type = 'triangle';
     tri.frequency.setValueAtTime(190 * j, now);
-    tri.frequency.exponentialRampToValueAtTime(42, now + 0.095);
+    tri.frequency.exponentialRampToValueAtTime(46, now + 0.075);
 
     const sine = ctx.createOscillator();
     sine.type = 'sine';
     sine.frequency.setValueAtTime(170 * j, now);
-    sine.frequency.exponentialRampToValueAtTime(42, now + 0.105);
+    sine.frequency.exponentialRampToValueAtTime(44, now + 0.082);
 
     const subGain = ctx.createGain();
     subGain.gain.setValueAtTime(0.001, now);
-    subGain.gain.linearRampToValueAtTime(0.88, now + 0.002);
-    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.115);
+    subGain.gain.linearRampToValueAtTime(0.72, now + 0.002);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
 
     tri.connect(subGain);
     sine.connect(subGain);
     subGain.connect(out);
     tri.start(now);
     sine.start(now);
-    tri.stop(now + 0.125);
-    sine.stop(now + 0.125);
+    tri.stop(now + 0.095);
+    sine.stop(now + 0.095);
 
-    // Layer 4 — Mechanical Bolt / Slide Clack (+32 ms)
-    const boltTime = now + 0.032;
+    // Layer 4 — Mechanical Bolt / Slide Clack (+26 ms)
+    const boltTime = now + 0.026;
     const bolt = ctx.createBufferSource();
     bolt.buffer = this.whiteNoiseBuffer;
     const boltFilter = ctx.createBiquadFilter();
     boltFilter.type = 'bandpass';
-    boltFilter.frequency.setValueAtTime(1800 * j, boltTime);
+    boltFilter.frequency.setValueAtTime(1850 * j, boltTime);
     boltFilter.Q.setValueAtTime(3.2, boltTime);
 
     const boltGain = ctx.createGain();
     boltGain.gain.setValueAtTime(0.001, boltTime);
-    boltGain.gain.linearRampToValueAtTime(0.32, boltTime + 0.002);
-    boltGain.gain.exponentialRampToValueAtTime(0.001, boltTime + 0.026);
+    boltGain.gain.linearRampToValueAtTime(0.26, boltTime + 0.002);
+    boltGain.gain.exponentialRampToValueAtTime(0.001, boltTime + 0.022);
 
     bolt.connect(boltFilter);
     boltFilter.connect(boltGain);
     boltGain.connect(out);
-    bolt.start(boltTime, Math.random() * 0.2, 0.032);
+    bolt.start(boltTime, Math.random() * 0.2, 0.028);
   }
 
   /**

@@ -105,6 +105,7 @@ export default function App() {
   const clientSessionRef = useRef<AimClientSession | null>(null);
   const wakeLockRef = useRef<WakeLockGuard>(new WakeLockGuard());
   const hitHistoryRef = useRef<Map<string, HitProof>>(new Map());
+  const processedShotIdsRef = useRef<Set<string>>(new Set());
   const hitProofTimerRef = useRef<number | null>(null);
   const hostTickTimerRef = useRef<number | null>(null);
   const lastBroadcastSyncRef = useRef<number>(0);
@@ -195,6 +196,7 @@ export default function App() {
     setIsCreatingRoom(false);
     setIsJoiningRoom(false);
     hitHistoryRef.current.clear();
+    processedShotIdsRef.current.clear();
     saveActiveRoom(null);
   }, []);
 
@@ -505,6 +507,13 @@ export default function App() {
 
       if (msg.type === 'HIT_CLAIM') {
         if (current.phase !== 'playing') return;
+        if (msg.shotId) {
+          if (processedShotIdsRef.current.has(msg.shotId)) return;
+          if (processedShotIdsRef.current.size > 500) {
+            processedShotIdsRef.current.clear();
+          }
+          processedShotIdsRef.current.add(msg.shotId);
+        }
         const attacker = current.players.find((p) => p.id === senderId);
         const target = current.players.find((p) => p.id === msg.targetId);
         if (!attacker || !target || !attacker.alive || !target.alive) return;
@@ -940,6 +949,7 @@ export default function App() {
 
       const now = Date.now();
       hitHistoryRef.current.clear();
+      processedShotIdsRef.current.clear();
       setDisputeAlerts([]);
       setActiveHitProof(null);
 
@@ -994,7 +1004,7 @@ export default function App() {
   }, [isHost, selfId]);
 
   const handleHitClaim = useCallback(
-    (targetId: string, snapshotDataUrl?: string) => {
+    (targetId: string, snapshotDataUrl?: string, shotId?: string) => {
       const current = roomRef.current;
       if (!current) return;
 
@@ -1010,6 +1020,7 @@ export default function App() {
             playerId: selfId,
             targetId,
             timestamp: Date.now(),
+            shotId,
             snapshotDataUrl: safeSnapshot,
           },
           selfHandle
@@ -1020,6 +1031,7 @@ export default function App() {
           playerId: selfId,
           targetId,
           timestamp: Date.now(),
+          shotId,
           snapshotDataUrl: safeSnapshot,
         });
       }
@@ -1114,6 +1126,7 @@ export default function App() {
     }
     const current = roomRef.current;
     hitHistoryRef.current.clear();
+    processedShotIdsRef.current.clear();
     setActiveHitProof(null);
     setDisputeAlerts([]);
 

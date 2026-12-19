@@ -8,7 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { poseDetector } from '../lib/poseDetector';
+import { CapturedShotFrame, poseDetector } from '../lib/poseDetector';
 import { sound } from '../lib/sound';
 import {
   ConnectionQuality,
@@ -36,7 +36,7 @@ interface GameScreenProps {
   onDisputeHit: (hitId: string) => void;
   onResolveDispute: (hitId: string, undo: boolean) => void;
   onShotFired: () => void;
-  onHitClaim: (targetId: string, snapshotDataUrl?: string) => void;
+  onHitClaim: (targetId: string, snapshotDataUrl?: string, shotId?: string) => void;
   onEndMatch?: () => void;
   onLeave: () => void;
 }
@@ -57,6 +57,21 @@ interface PracticeTarget {
   color: string;
   hitAt: number | null;
 }
+
+type QueuedShot =
+  | {
+      kind: 'practice-camera';
+      frame: CapturedShotFrame;
+    }
+  | {
+      kind: 'multiplayer';
+      frame: CapturedShotFrame;
+      shotId: string;
+      strictness: NonNullable<RoomState>['settings']['strictness'];
+      candidates: RoomState['players'];
+    };
+
+const MAX_PENDING_SHOTS = 3;
 
 function formatTimer(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
@@ -89,6 +104,12 @@ export function GameScreen({
   const reticleTimerRef = useRef<number | null>(null);
   const bloomTimerRef = useRef<number | null>(null);
   const shakeTimerRef = useRef<number | null>(null);
+  const autoReloadTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const reacquiringRef = useRef(false);
+  const reacquireCountRef = useRef(0);
+  const shotQueueRef = useRef<QueuedShot[]>([]);
+  const processingQueueRef = useRef(false);
 
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [torchSupported, setTorchSupported] = useState(false);
@@ -97,6 +118,8 @@ export function GameScreen({
 
   const [ammo, setAmmo] = useState(MAG_SIZE);
   const [reloading, setReloading] = useState(false);
+  const ammoRef = useRef(MAG_SIZE);
+  const reloadingRef = useRef(false);
   const [recoilSeq, setRecoilSeq] = useState(0);
   const [flashMeta, setFlashMeta] = useState<{ rotation: number; scale: number }>({
     rotation: 0,
@@ -137,6 +160,28 @@ export function GameScreen({
     () => room?.players.find((p) => p.id === selfId) ?? null,
     [room, selfId]
   );
+
+  // Live refs so camera effect stays strictly mount-only and rapid shots never read stale state
+  const modeRef = useRef(mode);
+  const roomRef = useRef(room);
+  const meRef = useRef(me);
+  const selfIdRef = useRef(selfId);
+  const practiceViewRef = useRef(practiceView);
+  const practiceTargetsRef = useRef(practiceTargets);
+  const onShotFiredRef = useRef(onShotFired);
+  const onHitClaimRef = useRef(onHitClaim);
+  const leavingRef = useRef(false);
+
+  useEffect(() => {
+    modeRef.current = mode;
+    roomRef.current = room;
+    meRef.current = me;
+    selfIdRef.current = selfId;
+    practiceViewRef.current = practiceView;
+    practiceTargetsRef.current = practiceTargets;
+    onShotFiredRef.current = onShotFired;
+    onHitClaimRef.current = onHitClaim;
+  }, [mode, room, me, selfId, practiceView, practiceTargets, onShotFired, onHitClaim]);
 
   const prevHpRef = useRef<number | null>(me?.hp ?? null);
 
@@ -251,23 +296,46 @@ export function GameScreen({
     return () => window.cancelAnimationFrame(rafId);
   }, [mode, practiceView]);
 
-  // Start live camera (rear preferred, ideal constraints)
+  // Stop camera helper (called strictly on explicit Leave or unmount)
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current.getTracks().forEach((track) => {
+        track.onended = null;
+        track.onmute = null;
+        track.stop();
+      });
       streamRef.current = null;
     }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
+    const video = videoRef.current;
+    if (video) {
+      video.onpause = null;
+      video.srcObject = null;
     }
     setTorchOn(false);
     setTorchSupported(false);
   }, []);
 
+  // Strictly mount-only camera lifecycle with 150ms release delay & self-healing recovery
   useEffect(() => {
-    let cancelled = false;
+    mountedRef.current = true;
+    leavingRef.current = false;
+    reacquiringRef.current = false;
+    reacquireCountRef.current = 0;
 
-    const startCamera = async () => {
+    let cancelled = false;
+    let startDelayTimer: number | null = null;
+
+    const resumeVideoIfPaused = () => {
+      const video = videoRef.current;
+      if (!video || !streamRef.current || cancelled || leavingRef.current) return;
+      if (video.paused) {
+        void video.play().catch(() => {});
+      }
+    };
+
+    const startCamera = async (isReacquire = false) => {
+      if (cancelled || leavingRef.current) return;
+
       if (
         typeof window !== 'undefined' &&
         !window.isSecureContext &&
@@ -285,6 +353,13 @@ export function GameScreen({
         return;
       }
 
+      if (isReacquire) {
+        if (reacquiringRef.current || reacquireCountRef.current >= 2) return;
+        reacquiringRef.current = true;
+        reacquireCountRef.current += 1;
+        stopCamera();
+      }
+
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
@@ -295,49 +370,91 @@ export function GameScreen({
           audio: false,
         });
 
-        if (cancelled) {
+        if (cancelled || leavingRef.current || !mountedRef.current) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
 
         streamRef.current = stream;
+        setCameraError(null);
+
         const video = videoRef.current;
         if (video) {
           video.srcObject = stream;
+          video.onpause = () => {
+            if (!cancelled && !leavingRef.current && streamRef.current && document.visibilityState === 'visible') {
+              void video.play().catch(() => {});
+            }
+          };
           await video.play().catch(() => {});
         }
 
         const track = stream.getVideoTracks()[0];
-        if (track && typeof track.getCapabilities === 'function') {
-          const caps = track.getCapabilities() as { torch?: boolean };
-          setTorchSupported(Boolean(caps.torch));
+        if (track) {
+          track.onended = () => {
+            if (!cancelled && !leavingRef.current && mountedRef.current) {
+              window.setTimeout(() => {
+                void startCamera(true);
+              }, 200);
+            }
+          };
+          track.onmute = () => {
+            resumeVideoIfPaused();
+          };
+          if (typeof track.getCapabilities === 'function') {
+            const caps = track.getCapabilities() as { torch?: boolean };
+            setTorchSupported(Boolean(caps.torch));
+          }
         }
 
         void poseDetector.ensureLoaded().then((st) => {
-          if (!cancelled && st === 'fallback') setSimpleMode(true);
+          if (!cancelled && mountedRef.current && st === 'fallback') setSimpleMode(true);
         });
       } catch {
-        if (!cancelled) {
+        if (!cancelled && mountedRef.current) {
           setCameraError(
-            mode === 'practice'
+            modeRef.current === 'practice'
               ? 'Camera permission was blocked. You can still use Moving Targets to practise.'
               : 'Camera permission was blocked. Allow camera access in your browser settings and try again.'
           );
         }
+      } finally {
+        reacquiringRef.current = false;
       }
     };
 
-    void startCamera();
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible' || cancelled || leavingRef.current) return;
+      const track = streamRef.current?.getVideoTracks()[0];
+      if (!track || track.readyState === 'ended') {
+        void startCamera(true);
+      } else {
+        resumeVideoIfPaused();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    // Wait ~150ms so ColorScanner / previous view cleanly releases camera hardware
+    startDelayTimer = window.setTimeout(() => {
+      void startCamera(false);
+    }, 150);
 
     return () => {
       cancelled = true;
+      mountedRef.current = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (startDelayTimer !== null) window.clearTimeout(startDelayTimer);
       stopCamera();
+      shotQueueRef.current = [];
       if (reloadTimerRef.current) window.clearTimeout(reloadTimerRef.current);
+      if (autoReloadTimerRef.current) window.clearTimeout(autoReloadTimerRef.current);
       if (reticleTimerRef.current) window.clearTimeout(reticleTimerRef.current);
       if (bloomTimerRef.current) window.clearTimeout(bloomTimerRef.current);
       if (shakeTimerRef.current) window.clearTimeout(shakeTimerRef.current);
     };
-  }, [mode, stopCamera]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0];
@@ -354,7 +471,7 @@ export function GameScreen({
   };
 
   const setTransientReticle = useCallback(
-    (kind: 'hit' | 'miss', label?: string, ms = 680) => {
+    (kind: 'hit' | 'miss', label?: string, ms = 650) => {
       if (reticleTimerRef.current) window.clearTimeout(reticleTimerRef.current);
       setReticle((prev) => ({ kind, label, seq: prev.seq + 1 }));
       reticleTimerRef.current = window.setTimeout(() => {
@@ -365,17 +482,20 @@ export function GameScreen({
   );
 
   const startReload = useCallback(() => {
-    if (reloading || ammo >= MAG_SIZE) return;
+    if (reloadingRef.current || ammoRef.current >= MAG_SIZE) return;
     sound.unlock();
+    reloadingRef.current = true;
     setReloading(true);
     sound.playReload();
     if (reloadTimerRef.current) window.clearTimeout(reloadTimerRef.current);
     reloadTimerRef.current = window.setTimeout(() => {
+      ammoRef.current = MAG_SIZE;
+      reloadingRef.current = false;
       setAmmo(MAG_SIZE);
       setReloading(false);
       reloadTimerRef.current = null;
     }, RELOAD_DURATION_MS);
-  }, [ammo, reloading]);
+  }, []);
 
   // Practice-mode helper to preview all progressive injury tiers easily
   const handlePracticeTestHit = useCallback(() => {
@@ -393,16 +513,88 @@ export function GameScreen({
     });
   }, [triggerIncomingHitFx]);
 
-  const handleFire = useCallback(async () => {
+  // Lightweight sequential async queue so rapid-fire shots NEVER block each other
+  const drainShotQueue = useCallback(async () => {
+    if (processingQueueRef.current) return;
+    processingQueueRef.current = true;
+    try {
+      while (shotQueueRef.current.length > 0 && mountedRef.current) {
+        const job = shotQueueRef.current.shift()!;
+        if (job.kind === 'practice-camera') {
+          const check = await poseDetector.detectPersonInFrame(job.frame);
+          if (!mountedRef.current) break;
+          setSimpleMode(check.usedFallback);
+          if (check.found) {
+            sound.playHit();
+            setImpactBurstSeq((s) => s + 1);
+            setPracticeScore((s) => s + 1);
+            setTransientReticle('hit', 'HIT', 650);
+          } else {
+            sound.playMiss();
+            setTransientReticle(
+              'miss',
+              check.usedFallback ? 'Wrong shirt' : 'No target',
+              650
+            );
+          }
+          continue;
+        }
+
+        const result = await poseDetector.analyzeFrame(
+          job.frame,
+          job.candidates,
+          job.strictness,
+          true
+        );
+        if (!mountedRef.current) break;
+        setSimpleMode(result.usedFallback);
+
+        if (result.hit && result.matchedPlayer) {
+          sound.playHit();
+          setImpactBurstSeq((s) => s + 1);
+          setTransientReticle('hit', 'HIT', 650);
+          onHitClaimRef.current(
+            result.matchedPlayer.id,
+            result.snapshotDataUrl,
+            job.shotId
+          );
+        } else {
+          sound.playMiss();
+          const label =
+            result.reason === 'color_mismatch' ? 'Wrong shirt' : 'No target';
+          setTransientReticle('miss', label, 650);
+        }
+      }
+    } finally {
+      processingQueueRef.current = false;
+    }
+  }, [setTransientReticle]);
+
+  const enqueueShot = useCallback(
+    (job: QueuedShot) => {
+      if (shotQueueRef.current.length >= MAX_PENDING_SHOTS) {
+        // Keep queue fresh with latest shots during rapid bursts
+        shotQueueRef.current.shift();
+      }
+      shotQueueRef.current.push(job);
+      void drainShotQueue();
+    },
+    [drainShotQueue]
+  );
+
+  // Instant non-blocking fire triggered on onPointerDown
+  const handleFire = useCallback(() => {
     sound.unlock();
 
-    if (mode === 'multiplayer' && (!me || !me.alive)) return;
+    const currentMode = modeRef.current;
+    const currentMe = meRef.current;
+    if (currentMode === 'multiplayer' && (!currentMe || !currentMe.alive)) return;
 
     const now = Date.now();
     if (now - lastFireAtRef.current < FIRE_COOLDOWN_MS) return;
 
-    if (reloading) return;
-    if (ammo <= 0) {
+    if (reloadingRef.current) return;
+    if (ammoRef.current <= 0) {
       sound.playEmpty();
       startReload();
       return;
@@ -411,7 +603,8 @@ export function GameScreen({
     lastFireAtRef.current = now;
 
     // Instant zero-lag firing response + randomized muzzle fire
-    const nextAmmo = ammo - 1;
+    const nextAmmo = Math.max(0, ammoRef.current - 1);
+    ammoRef.current = nextAmmo;
     setAmmo(nextAmmo);
     setFlashMeta({
       rotation: (Math.random() - 0.5) * 50, // ±25 deg
@@ -420,34 +613,35 @@ export function GameScreen({
     setRecoilSeq((s) => s + 1);
     triggerShake('shot');
 
-    // Crosshair bloom outward (~6px) then snap cleanly back in
+    // Crosshair bloom outward then snap cleanly back in
     setCrosshairBloom(true);
     if (bloomTimerRef.current) window.clearTimeout(bloomTimerRef.current);
     bloomTimerRef.current = window.setTimeout(() => {
       setCrosshairBloom(false);
-    }, 110);
+    }, 85);
 
     sound.playShot();
-    navigator.vibrate?.(35);
+    navigator.vibrate?.(25);
 
     if (nextAmmo === 0) {
-      window.setTimeout(() => startReload(), 180);
+      if (autoReloadTimerRef.current) window.clearTimeout(autoReloadTimerRef.current);
+      autoReloadTimerRef.current = window.setTimeout(() => startReload(), 120);
     }
 
     // Practice Mode (virtual moving targets)
-    if (mode === 'practice' && practiceView === 'targets') {
+    if (currentMode === 'practice' && practiceViewRef.current === 'targets') {
       setPracticeShots((s) => s + 1);
-      const hitIdx = practiceTargets.findIndex((t) => {
+      const targets = practiceTargetsRef.current;
+      const hitIdx = targets.findIndex((t) => {
         const dx = t.x - 50;
         const dy = t.y - 50;
-        return Math.hypot(dx, dy) <= 13;
+        return Math.hypot(dx, dy) <= 15;
       });
       if (hitIdx >= 0) {
-        const target = practiceTargets[hitIdx];
         sound.playHit();
         setImpactBurstSeq((s) => s + 1);
         setPracticeScore((s) => s + 1);
-        setTransientReticle('hit', `Hit ${target.name}`);
+        setTransientReticle('hit', 'HIT', 650);
         const hitTime = performance.now();
         setPracticeTargets((prev) =>
           prev.map((t, i) =>
@@ -463,7 +657,7 @@ export function GameScreen({
         );
       } else {
         sound.playMiss();
-        setTransientReticle('miss', 'Miss');
+        setTransientReticle('miss', 'No target', 650);
       }
       return;
     }
@@ -471,83 +665,45 @@ export function GameScreen({
     const video = videoRef.current;
     const frame = video ? poseDetector.captureFrame(video) : null;
 
-    if (mode === 'practice') {
+    if (currentMode === 'practice') {
       setPracticeShots((s) => s + 1);
       if (!video || !frame) {
         sound.playMiss();
-        setTransientReticle('miss', 'Camera not ready');
+        setTransientReticle('miss', 'No target', 650);
         return;
       }
-      setReticle((prev) => ({ kind: 'checking', seq: prev.seq + 1 }));
-      const check = await poseDetector.detectPersonOnly(video);
-      setSimpleMode(check.usedFallback);
-      if (check.found) {
-        sound.playHit();
-        setImpactBurstSeq((s) => s + 1);
-        setPracticeScore((s) => s + 1);
-        setTransientReticle('hit', 'Person detected');
-      } else {
-        sound.playMiss();
-        setTransientReticle(
-          'miss',
-          check.usedFallback ? 'Simple Color Mode' : 'No person in sights'
-        );
-      }
+      enqueueShot({ kind: 'practice-camera', frame });
       return;
     }
 
-    onShotFired();
+    onShotFiredRef.current();
 
-    if (!frame || !room) {
+    const currentRoom = roomRef.current;
+    if (!frame || !currentRoom) {
       sound.playMiss();
-      setTransientReticle('miss', 'Camera not ready');
+      setTransientReticle('miss', 'No target', 650);
       return;
     }
 
-    const candidates = room.players.filter(
-      (p) => p.id !== selfId && p.alive && Boolean(p.hsv)
+    const candidates = currentRoom.players.filter(
+      (p) => p.id !== selfIdRef.current && p.alive && Boolean(p.hsv)
     );
 
     if (candidates.length === 0) {
       sound.playMiss();
-      setTransientReticle('miss', 'No targets left');
+      setTransientReticle('miss', 'No target', 650);
       return;
     }
 
-    setReticle((prev) => ({ kind: 'checking', seq: prev.seq + 1 }));
-
-    const result = await poseDetector.analyzeFrame(
+    const shotId = `shot-${now}-${Math.random().toString(36).slice(2, 8)}`;
+    enqueueShot({
+      kind: 'multiplayer',
       frame,
+      shotId,
+      strictness: currentRoom.settings.strictness,
       candidates,
-      room.settings.strictness,
-      true
-    );
-    setSimpleMode(result.usedFallback);
-
-    if (result.hit && result.matchedPlayer) {
-      sound.playHit();
-      setImpactBurstSeq((s) => s + 1);
-      setTransientReticle('hit', `Hit ${result.matchedPlayer.nickname}`, 850);
-      onHitClaim(result.matchedPlayer.id, result.snapshotDataUrl);
-    } else {
-      sound.playMiss();
-      setTransientReticle('miss', result.message, 750);
-    }
-  }, [
-    ammo,
-    me,
-    mode,
-    onHitClaim,
-    onShotFired,
-    practiceTargets,
-    practiceView,
-    reloading,
-    room,
-    selfId,
-    setTransientReticle,
-    startReload,
-    triggerShake,
-  ]);
+    });
+  }, [enqueueShot, setTransientReticle, startReload, triggerShake]);
 
   const sortedPlayers = useMemo(() => {
     if (!room) return [];
@@ -575,9 +731,12 @@ export function GameScreen({
   const fireShutter = (
     <button
       type="button"
-      onClick={() => void handleFire()}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        handleFire();
+      }}
       disabled={mode === 'multiplayer' && (!me || !me.alive)}
-      className="flex h-[78px] w-[78px] shrink-0 items-center justify-center rounded-full border-[3px] border-[#C81E2B] bg-[#0D0D0F]/45 text-[11px] font-extrabold tracking-[0.16em] text-white uppercase backdrop-blur-[2px] transition-transform active:scale-92 disabled:opacity-35"
+      className="flex h-[78px] w-[78px] shrink-0 touch-manipulation items-center justify-center rounded-full border-[3px] border-[#C81E2B] bg-[#0D0D0F]/45 text-[11px] font-extrabold tracking-[0.16em] text-white uppercase backdrop-blur-[2px] transition-transform active:scale-92 disabled:opacity-35"
       aria-label="Fire"
     >
       <span className="flex h-[62px] w-[62px] items-center justify-center rounded-full bg-[#C81E2B] shadow-[0_0_24px_rgba(200,30,43,0.45)]">
@@ -639,19 +798,32 @@ export function GameScreen({
         )}
       </div>
 
-      {/* Crisp minimal ammo ticks directly over scrim */}
-      <div className="flex items-center gap-1.5 drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
-        <span className="mr-1 font-mono text-[13px] font-bold tabular-nums text-white">
-          {ammo}
-        </span>
-        {Array.from({ length: MAG_SIZE }).map((_, i) => (
+      {/* Compact numeric + slim progress bar for 20-round magazine (fits 360px cleanly) */}
+      <div className="flex flex-col gap-1.5 drop-shadow-[0_1px_5px_rgba(0,0,0,0.9)]">
+        <div
+          className={`flex items-baseline gap-1 font-mono tabular-nums ${
+            alignRight ? 'justify-end' : 'justify-start'
+          }`}
+        >
           <span
-            key={i}
-            className={`h-3 w-[3px] transition-colors ${
-              i < ammo ? 'bg-white' : 'bg-white/25'
+            className={`text-[15px] font-bold leading-none ${
+              ammo === 0 ? 'text-[#FF8C94]' : 'text-white'
             }`}
+          >
+            {ammo}
+          </span>
+          <span className="text-[11px] font-semibold leading-none text-white/60">
+            / {MAG_SIZE}
+          </span>
+        </div>
+        <div className="h-[3px] w-24 overflow-hidden bg-white/25">
+          <div
+            className={`h-full transition-all duration-100 ${
+              ammo <= 4 ? 'bg-[#C81E2B]' : 'bg-white'
+            }`}
+            style={{ width: `${Math.max(0, Math.min(100, (ammo / MAG_SIZE) * 100))}%` }}
           />
-        ))}
+        </div>
       </div>
     </div>
   );
@@ -672,17 +844,17 @@ export function GameScreen({
         key={`shake-${viewportShake.seq}`}
         className={`relative h-full w-full ${shakeClass}`}
       >
-        {/* Live Camera Feed */}
-        {!cameraError ? (
-          <video
-            ref={videoRef}
-            playsInline
-            muted
-            autoPlay
-            className="h-full w-full object-cover"
-          />
-        ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center bg-[#141417] px-6 text-center">
+        {/* Live Camera Feed — always mounted unconditionally so video surface never resets */}
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          className="absolute inset-0 z-0 h-full w-full bg-black object-cover"
+        />
+
+        {cameraError && (
+          <div className="absolute inset-0 z-5 flex flex-col items-center justify-center bg-[#141417]/95 px-6 text-center">
             <Camera className="mb-3 h-10 w-10 text-white/40" strokeWidth={1.5} />
             <p className="max-w-xs text-sm leading-relaxed text-white/80">
               {cameraError}
@@ -847,6 +1019,7 @@ export function GameScreen({
                 type="button"
                 onClick={() => {
                   setLeaveConfirm(false);
+                  leavingRef.current = true;
                   stopCamera();
                   onLeave();
                 }}
@@ -895,90 +1068,83 @@ export function GameScreen({
         </div>
       )}
 
-      {/* Center Minimalist Precision Reticle with Bloom on Fire */}
-      <div className="pointer-events-none fixed top-1/2 left-1/2 z-20 -translate-x-1/2 -translate-y-1/2">
+      {/* Center Precision Lens Reticle (88px outer ring, 14px ticks, 4px dot) */}
+      <div className="pointer-events-none fixed top-1/2 left-1/2 z-20 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center">
         <svg
-          width="72"
-          height="72"
-          viewBox="0 0 72 72"
+          width="140"
+          height="140"
+          viewBox="0 0 140 140"
           fill="none"
-          className={`transition-transform duration-100 ${
-            reticle.kind === 'checking' ? 'scale-92 opacity-85' : 'scale-100'
-          }`}
+          className="overflow-visible [filter:drop-shadow(0_0_2.5px_rgba(0,0,0,0.85))]"
           aria-hidden="true"
         >
           <circle
-            cx="36"
-            cy="36"
-            r="16"
-            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.86)'}
-            strokeWidth={reticle.kind === 'hit' ? '1.8' : '1.2'}
-            className="transition-all duration-100"
-          />
-          {/* Top Tick */}
-          <line
-            x1="36"
-            y1={11 - tickOffset}
-            x2="36"
-            y2={19 - tickOffset}
+            cx="70"
+            cy="70"
+            r="44"
             stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.92)'}
-            strokeWidth="1.6"
-            strokeLinecap="square"
-            className="transition-all duration-100"
+            strokeWidth={reticle.kind === 'hit' ? '2.25' : '1.75'}
+            className="transition-all duration-75"
           />
-          {/* Bottom Tick */}
+          {/* Top Tick (14px) */}
           <line
-            x1="36"
-            y1={53 + tickOffset}
-            x2="36"
-            y2={61 + tickOffset}
-            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.92)'}
-            strokeWidth="1.6"
+            x1="70"
+            y1={7 - tickOffset}
+            x2="70"
+            y2={21 - tickOffset}
+            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
+            strokeWidth="1.75"
             strokeLinecap="square"
-            className="transition-all duration-100"
+            className="transition-all duration-75"
           />
-          {/* Left Tick */}
+          {/* Bottom Tick (14px) */}
           <line
-            x1={11 - tickOffset}
-            y1="36"
-            x2={19 - tickOffset}
-            y2="36"
-            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.92)'}
-            strokeWidth="1.6"
+            x1="70"
+            y1={119 + tickOffset}
+            x2="70"
+            y2={133 + tickOffset}
+            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
+            strokeWidth="1.75"
             strokeLinecap="square"
-            className="transition-all duration-100"
+            className="transition-all duration-75"
           />
-          {/* Right Tick */}
+          {/* Left Tick (14px) */}
           <line
-            x1={53 + tickOffset}
-            y1="36"
-            x2={61 + tickOffset}
-            y2="36"
-            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.92)'}
-            strokeWidth="1.6"
+            x1={7 - tickOffset}
+            y1="70"
+            x2={21 - tickOffset}
+            y2="70"
+            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
+            strokeWidth="1.75"
             strokeLinecap="square"
-            className="transition-all duration-100"
+            className="transition-all duration-75"
+          />
+          {/* Right Tick (14px) */}
+          <line
+            x1={119 + tickOffset}
+            y1="70"
+            x2={133 + tickOffset}
+            y2="70"
+            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
+            strokeWidth="1.75"
+            strokeLinecap="square"
+            className="transition-all duration-75"
           />
           <circle
-            cx="36"
-            cy="36"
+            cx="70"
+            cy="70"
             r="2"
             fill={reticle.kind === 'hit' ? '#C81E2B' : '#FFFFFF'}
           />
         </svg>
 
-        {reticle.kind === 'miss' && (
-          <span
-            key={`miss-${reticle.seq}`}
-            className="animate-reticle-pop absolute top-1/2 left-1/2 h-14 w-14 rounded-full border border-white/60"
-          />
-        )}
-
         {reticle.label && reticle.kind !== 'idle' && (
           <div
             key={`lbl-${reticle.seq}`}
-            className={`mt-1 whitespace-nowrap text-center text-[11px] font-bold tracking-[0.08em] uppercase drop-shadow-[0_1px_6px_rgba(0,0,0,0.95)] ${
-              reticle.kind === 'hit' ? 'text-[#FF8C94]' : 'text-white/90'
+            className={`absolute top-full mt-1 whitespace-nowrap rounded-sm px-2 py-0.5 text-[11px] font-bold tracking-[0.08em] uppercase backdrop-blur-[2px] ${
+              reticle.kind === 'hit'
+                ? 'bg-[#C81E2B]/85 text-white'
+                : 'bg-black/55 text-white/95'
             }`}
           >
             {reticle.label}

@@ -186,6 +186,202 @@ export function pointInPolygon(point: Point2D, polygon: Point2D[]): boolean {
   return inside;
 }
 
+function distPointToSegmentSq(p: Point2D, a: Point2D, b: Point2D): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-9) {
+    const px = p.x - a.x;
+    const py = p.y - a.y;
+    return px * px + py * py;
+  }
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  const projX = a.x + t * dx;
+  const projY = a.y + t * dy;
+  const px = p.x - projX;
+  const py = p.y - projY;
+  return px * px + py * py;
+}
+
+export function circleIntersectsPolygon(
+  center: Point2D,
+  radius: number,
+  polygon: Point2D[]
+): boolean {
+  if (polygon.length < 3) return false;
+  if (pointInPolygon(center, polygon)) return true;
+  const rSq = radius * radius;
+  for (let i = 0; i < polygon.length; i++) {
+    const a = polygon[i];
+    const b = polygon[(i + 1) % polygon.length];
+    if (distPointToSegmentSq(center, a, b) <= rSq) return true;
+  }
+  return false;
+}
+
+/**
+ * Discards only extreme blown-out glare (V > 0.96 && S < 0.08)
+ * and near-pure black shadow (V < 0.08).
+ */
+export function isValidShirtPixel(hsv: HSV): boolean {
+  if (hsv.v < 0.08) return false;
+  if (hsv.v > 0.96 && hsv.s < 0.08) return false;
+  return true;
+}
+
+interface ColorCluster {
+  hsv: HSV;
+  hex: string;
+  count: number;
+  weight: number;
+}
+
+/**
+ * Groups sampled pixels into compact HSV clusters (12 hue buckets + neutral dark/mid/light)
+ * so shadows, folds, or small shirt prints never muddy the dominant color reading.
+ */
+function buildDominantClusters(samples: RGB[]): ColorCluster[] {
+  if (samples.length === 0) return [];
+
+  const buckets = new Map<string, RGB[]>();
+  for (const px of samples) {
+    const hsv = rgbToHsv(px);
+    if (!isValidShirtPixel(hsv)) continue;
+    let key: string;
+    if (hsv.s < 0.18) {
+      key = hsv.v < 0.34 ? 'n-dark' : hsv.v < 0.72 ? 'n-mid' : 'n-light';
+    } else {
+      const bin = Math.floor(((hsv.h + 15) % 360) / 30); // 12 perceptual hue bins
+      key = `h-${bin}`;
+    }
+    const list = buckets.get(key);
+    if (list) list.push(px);
+    else buckets.set(key, [px]);
+  }
+
+  let totalValid = 0;
+  for (const list of buckets.values()) totalValid += list.length;
+
+  // Fallback if every pixel was filtered as extreme glare/black
+  if (totalValid === 0) {
+    const rgb = computeTrimmedMeanRgb(samples);
+    return [{ hsv: rgbToHsv(rgb), hex: rgbToHex(rgb), count: samples.length, weight: 1 }];
+  }
+
+  const clusters: ColorCluster[] = [];
+  for (const list of buckets.values()) {
+    const rgb = computeTrimmedMeanRgb(list);
+    clusters.push({
+      hsv: rgbToHsv(rgb),
+      hex: rgbToHex(rgb),
+      count: list.length,
+      weight: list.length / totalValid,
+    });
+  }
+
+  clusters.sort((a, b) => b.count - a.count);
+  return clusters;
+}
+
+/**
+ * Samples pixels strictly inside the intersection of the center lens circle
+ * and the inner torso polygon. Falls back to the inner torso pixels closest to
+ * the lens center if the overlap is tiny (never touches background walls).
+ */
+export function sampleLensTorsoQuad(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  normalizedQuad: Point2D[], // ordered: leftShoulder, rightShoulder, rightHip, leftHip
+  lensCenterPx: Point2D,
+  lensRadiusPx: number,
+  candidates: PlayerState[],
+  strictness: DetectionStrictness
+): ColorMatchResult {
+  const innerNorm = scaleQuad(normalizedQuad, 0.88);
+  const innerPx = innerNorm.map((p) => ({ x: p.x * width, y: p.y * height }));
+
+  const minX = Math.max(0, Math.floor(Math.min(...innerPx.map((p) => p.x))));
+  const maxX = Math.min(width - 1, Math.ceil(Math.max(...innerPx.map((p) => p.x))));
+  const minY = Math.max(0, Math.floor(Math.min(...innerPx.map((p) => p.y))));
+  const maxY = Math.min(height - 1, Math.ceil(Math.max(...innerPx.map((p) => p.y))));
+
+  const imgData = ctx.getImageData(0, 0, width, height).data;
+  const rSq = lensRadiusPx * lensRadiusPx;
+  const boxW = Math.max(1, maxX - minX);
+  const boxH = Math.max(1, maxY - minY);
+  const step = Math.max(1, Math.floor(Math.min(boxW, boxH) / 16));
+
+  const intersectionSamples: RGB[] = [];
+  const torsoSamples: RGB[] = [];
+
+  for (let y = minY; y <= maxY; y += step) {
+    for (let x = minX; x <= maxX; x += step) {
+      const pt = { x, y };
+      if (!pointInPolygon(pt, innerPx)) continue;
+      const idx = (y * width + x) * 4;
+      const rgb: RGB = { r: imgData[idx], g: imgData[idx + 1], b: imgData[idx + 2] };
+      torsoSamples.push(rgb);
+      const dx = x - lensCenterPx.x;
+      const dy = y - lensCenterPx.y;
+      if (dx * dx + dy * dy <= rSq) {
+        intersectionSamples.push(rgb);
+      }
+    }
+  }
+
+  const chosenSamples =
+    intersectionSamples.length >= 12
+      ? intersectionSamples
+      : torsoSamples.length > 0
+        ? torsoSamples
+        : intersectionSamples;
+
+  if (chosenSamples.length === 0) {
+    const fallback = sampleInnerTorsoQuad(ctx, width, height, normalizedQuad, 7);
+    return matchShirtToPlayers(fallback.hsv, fallback.hex, candidates, strictness);
+  }
+
+  const clusters = buildDominantClusters(chosenSamples);
+  const threshold = getStrictnessThreshold(strictness);
+
+  // Only inspect meaningful dominant clusters (>= 16% share, or top cluster)
+  const significant = clusters.filter((c, i) => i === 0 || c.weight >= 0.16).slice(0, 3);
+
+  let bestPlayer: PlayerState | null = null;
+  let bestDistance = Infinity;
+  let bestCluster = significant[0] ?? clusters[0];
+
+  for (const cluster of significant) {
+    for (const player of candidates) {
+      if (!player.hsv) continue;
+      const dist = colorDistance(cluster.hsv, player.hsv);
+      if (dist < bestDistance) {
+        bestDistance = dist;
+        bestPlayer = player;
+        bestCluster = cluster;
+      }
+    }
+  }
+
+  if (bestPlayer && bestDistance <= threshold) {
+    return {
+      matchedPlayer: bestPlayer,
+      distance: bestDistance,
+      sampledHex: bestCluster.hex,
+      sampledHsv: bestCluster.hsv,
+    };
+  }
+
+  const dom = clusters[0];
+  return {
+    matchedPlayer: null,
+    distance: bestDistance,
+    sampledHex: dom.hex,
+    sampledHsv: dom.hsv,
+  };
+}
+
 /**
  * Samples an interpolated grid strictly inside the shrunk inner torso quad
  * so background walls/bedsheets never contaminate the shirt color reading.
@@ -220,11 +416,14 @@ export function sampleInnerTorsoQuad(
       const px = Math.max(0, Math.min(width - 1, Math.round(nx * width)));
       const py = Math.max(0, Math.min(height - 1, Math.round(ny * height)));
       const idx = (py * width + px) * 4;
-      samples.push({
+      const rgb: RGB = {
         r: imgData[idx],
         g: imgData[idx + 1],
         b: imgData[idx + 2],
-      });
+      };
+      if (isValidShirtPixel(rgbToHsv(rgb))) {
+        samples.push(rgb);
+      }
     }
   }
 
@@ -251,29 +450,29 @@ export function colorDistance(sample: HSV, target: HSV): number {
     const vDiff = Math.abs(sample.v - target.v);
     const sDiff = Math.abs(sample.s - target.s);
     // Neutral shirts require low saturation on the sampled region too
-    return vDiff * 1.15 + sDiff * 1.45;
+    return vDiff * 1.1 + sDiff * 1.35;
   }
 
   if (sampleIsNeutral) {
     // Penalize matching a colored shirt against a grey/white wall
-    return 0.85 + Math.abs(sample.s - target.s) * 0.8;
+    return 0.8 + Math.abs(sample.s - target.s) * 0.72;
   }
 
   const hDiff = circularHueDistance(sample.h, target.h) / 180; // 0..1
   const sDiff = Math.abs(sample.s - target.s);
   const vDiff = Math.abs(sample.v - target.v);
-  return hDiff * 2.2 + sDiff * 0.52 + vDiff * 0.38;
+  return hDiff * 2.0 + sDiff * 0.45 + vDiff * 0.34;
 }
 
 export function getStrictnessThreshold(strictness: DetectionStrictness): number {
   switch (strictness) {
     case 'strict':
-      return 0.34;
+      return 0.38;
     case 'forgiving':
-      return 0.62;
+      return 0.68;
     case 'normal':
     default:
-      return 0.48;
+      return 0.56;
   }
 }
 
