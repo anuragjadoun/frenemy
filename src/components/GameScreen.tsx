@@ -99,6 +99,7 @@ export function GameScreen({
 }: GameScreenProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const shakeLayerRef = useRef<HTMLDivElement | null>(null);
   const lastFireAtRef = useRef<number>(0);
   const reloadTimerRef = useRef<number | null>(null);
   const reticleTimerRef = useRef<number | null>(null);
@@ -112,6 +113,7 @@ export function GameScreen({
   const processingQueueRef = useRef(false);
 
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [cameraNeedsTap, setCameraNeedsTap] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [simpleMode, setSimpleMode] = useState(false);
@@ -126,10 +128,6 @@ export function GameScreen({
     scale: 1,
   });
   const [crosshairBloom, setCrosshairBloom] = useState(false);
-  const [viewportShake, setViewportShake] = useState<{
-    kind: 'none' | 'shot' | 'damage';
-    seq: number;
-  }>({ kind: 'none', seq: 0 });
 
   // Damage & Hit FX state
   const [hitSplashSeq, setHitSplashSeq] = useState(0);
@@ -186,12 +184,16 @@ export function GameScreen({
   const prevHpRef = useRef<number | null>(me?.hp ?? null);
 
   const triggerShake = useCallback((kind: 'shot' | 'damage') => {
+    const el = shakeLayerRef.current;
+    if (!el) return;
     if (shakeTimerRef.current) window.clearTimeout(shakeTimerRef.current);
-    setViewportShake((prev) => ({ kind, seq: prev.seq + 1 }));
-    shakeTimerRef.current = window.setTimeout(
-      () => setViewportShake((prev) => ({ kind: 'none', seq: prev.seq })),
-      kind === 'damage' ? 210 : 100
-    );
+    el.classList.remove('animate-screen-shake', 'animate-damage-shake');
+    // Force reflow on the isolated z-20 transparent overlay ONLY (never touches <video>)
+    void el.offsetWidth;
+    el.classList.add(kind === 'damage' ? 'animate-damage-shake' : 'animate-screen-shake');
+    shakeTimerRef.current = window.setTimeout(() => {
+      el.classList.remove('animate-screen-shake', 'animate-damage-shake');
+    }, kind === 'damage' ? 210 : 100);
   }, []);
 
   const triggerIncomingHitFx = useCallback(() => {
@@ -202,7 +204,13 @@ export function GameScreen({
 
   // Ensure AudioContext unlocks cleanly on very first pointer/touch inside GameScreen
   useEffect(() => {
-    const unlock = () => sound.unlock();
+    const unlock = () => {
+      try {
+        sound.unlock();
+      } catch {
+        // Ignore audio errors
+      }
+    };
     window.addEventListener('pointerdown', unlock, { once: true, passive: true });
     window.addEventListener('touchstart', unlock, { once: true, passive: true });
     return () => {
@@ -211,17 +219,24 @@ export function GameScreen({
     };
   }, []);
 
-  // Detect HP drop for asymmetric corner splash + shake + visceral audio + haptic
+  // Detect HP drop for asymmetric corner splash + shake + visceral audio + haptic (never touches video)
   useEffect(() => {
     if (!me) return;
     if (prevHpRef.current !== null && me.hp < prevHpRef.current) {
       triggerIncomingHitFx();
-      if (me.hp <= 0) {
-        sound.playEliminated();
-        navigator.vibrate?.([120, 60, 180]);
-      } else {
-        sound.playDamage();
-        navigator.vibrate?.([80, 40, 80]);
+      try {
+        if (me.hp <= 0) {
+          sound.playEliminated();
+        } else {
+          sound.playDamage();
+        }
+      } catch {
+        // Ignore audio playback errors
+      }
+      try {
+        navigator.vibrate?.(me.hp <= 0 ? [120, 60, 180] : [80, 40, 80]);
+      } catch {
+        // Ignore vibrate restrictions
       }
     }
     prevHpRef.current = me.hp;
@@ -315,7 +330,9 @@ export function GameScreen({
     setTorchSupported(false);
   }, []);
 
-  // Strictly mount-only camera lifecycle with 150ms release delay & self-healing recovery
+  // Camera lifecycle strictly keyed on [mode] with 150ms release delay & 800ms auto-heal watchdog
+  const startCameraRef = useRef<((isReacquire?: boolean) => Promise<void>) | null>(null);
+
   useEffect(() => {
     mountedRef.current = true;
     leavingRef.current = false;
@@ -324,12 +341,26 @@ export function GameScreen({
 
     let cancelled = false;
     let startDelayTimer: number | null = null;
+    let watchdogTimer: number | null = null;
 
     const resumeVideoIfPaused = () => {
       const video = videoRef.current;
-      if (!video || !streamRef.current || cancelled || leavingRef.current) return;
-      if (video.paused) {
-        void video.play().catch(() => {});
+      const stream = streamRef.current;
+      if (!video || !stream || cancelled || leavingRef.current) return;
+      if (video.srcObject !== stream) {
+        video.srcObject = stream;
+      }
+      if (video.paused || video.ended) {
+        void video
+          .play()
+          .then(() => {
+            if (!cancelled && mountedRef.current) setCameraNeedsTap(false);
+          })
+          .catch(() => {
+            if (!cancelled && mountedRef.current && reacquireCountRef.current >= 1) {
+              setCameraNeedsTap(true);
+            }
+          });
       }
     };
 
@@ -354,7 +385,11 @@ export function GameScreen({
       }
 
       if (isReacquire) {
-        if (reacquiringRef.current || reacquireCountRef.current >= 2) return;
+        if (reacquiringRef.current) return;
+        if (reacquireCountRef.current >= 1) {
+          setCameraNeedsTap(true);
+          return;
+        }
         reacquiringRef.current = true;
         reacquireCountRef.current += 1;
         stopCamera();
@@ -377,16 +412,26 @@ export function GameScreen({
 
         streamRef.current = stream;
         setCameraError(null);
+        setCameraNeedsTap(false);
 
         const video = videoRef.current;
         if (video) {
-          video.srcObject = stream;
+          if (video.srcObject !== stream) {
+            video.srcObject = stream;
+          }
           video.onpause = () => {
-            if (!cancelled && !leavingRef.current && streamRef.current && document.visibilityState === 'visible') {
+            if (
+              !cancelled &&
+              !leavingRef.current &&
+              streamRef.current &&
+              document.visibilityState === 'visible'
+            ) {
               void video.play().catch(() => {});
             }
           };
-          await video.play().catch(() => {});
+          await video.play().catch(() => {
+            if (!cancelled && mountedRef.current) setCameraNeedsTap(true);
+          });
         }
 
         const track = stream.getVideoTracks()[0];
@@ -412,16 +457,22 @@ export function GameScreen({
         });
       } catch {
         if (!cancelled && mountedRef.current) {
-          setCameraError(
-            modeRef.current === 'practice'
-              ? 'Camera permission was blocked. You can still use Moving Targets to practise.'
-              : 'Camera permission was blocked. Allow camera access in your browser settings and try again.'
-          );
+          if (isReacquire) {
+            setCameraNeedsTap(true);
+          } else {
+            setCameraError(
+              modeRef.current === 'practice'
+                ? 'Camera permission was blocked. You can still use Moving Targets to practise.'
+                : 'Camera permission was blocked. Allow camera access in your browser settings and try again.'
+            );
+          }
         }
       } finally {
         reacquiringRef.current = false;
       }
     };
+
+    startCameraRef.current = startCamera;
 
     const handleVisibilityChange = () => {
       if (document.visibilityState !== 'visible' || cancelled || leavingRef.current) return;
@@ -440,11 +491,40 @@ export function GameScreen({
       void startCamera(false);
     }, 150);
 
+    // Silent 800ms auto-heal watchdog (zero UI clutter while camera works)
+    watchdogTimer = window.setInterval(() => {
+      if (cancelled || leavingRef.current || !mountedRef.current) return;
+      if (document.visibilityState !== 'visible') return;
+      const video = videoRef.current;
+      const stream = streamRef.current;
+      if (!video || !stream) return;
+
+      const tracks = stream.getVideoTracks();
+      const allEnded =
+        tracks.length === 0 || tracks.every((t) => t.readyState === 'ended');
+      if (allEnded) {
+        void startCamera(true);
+        return;
+      }
+
+      if (video.srcObject !== stream) {
+        video.srcObject = stream;
+        void video.play().catch(() => {});
+        return;
+      }
+
+      if (video.paused || video.ended) {
+        void video.play().catch(() => {});
+      }
+    }, 800);
+
     return () => {
       cancelled = true;
       mountedRef.current = false;
+      startCameraRef.current = null;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (startDelayTimer !== null) window.clearTimeout(startDelayTimer);
+      if (watchdogTimer !== null) window.clearInterval(watchdogTimer);
       stopCamera();
       shotQueueRef.current = [];
       if (reloadTimerRef.current) window.clearTimeout(reloadTimerRef.current);
@@ -453,7 +533,15 @@ export function GameScreen({
       if (bloomTimerRef.current) window.clearTimeout(bloomTimerRef.current);
       if (shakeTimerRef.current) window.clearTimeout(shakeTimerRef.current);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, stopCamera]);
+
+  const handleManualRestoreCamera = useCallback(() => {
+    reacquireCountRef.current = 0;
+    setCameraNeedsTap(false);
+    const fn = startCameraRef.current;
+    if (fn) {
+      void fn(true);
+    }
   }, []);
 
   const toggleTorch = async () => {
@@ -483,10 +571,18 @@ export function GameScreen({
 
   const startReload = useCallback(() => {
     if (reloadingRef.current || ammoRef.current >= MAG_SIZE) return;
-    sound.unlock();
+    try {
+      sound.unlock();
+    } catch {
+      // Ignore
+    }
     reloadingRef.current = true;
     setReloading(true);
-    sound.playReload();
+    try {
+      sound.playReload();
+    } catch {
+      // Ignore
+    }
     if (reloadTimerRef.current) window.clearTimeout(reloadTimerRef.current);
     reloadTimerRef.current = window.setTimeout(() => {
       ammoRef.current = MAG_SIZE;
@@ -499,15 +595,27 @@ export function GameScreen({
 
   // Practice-mode helper to preview all progressive injury tiers easily
   const handlePracticeTestHit = useCallback(() => {
-    sound.unlock();
+    try {
+      sound.unlock();
+    } catch {
+      // Ignore
+    }
     setPracticeHp((prev) => {
       if (prev <= 15) {
         return 100;
       }
       const next =
         prev > 70 ? 55 : prev > 40 ? 28 : 12;
-      sound.playDamage();
-      navigator.vibrate?.([70, 35, 70]);
+      try {
+        sound.playDamage();
+      } catch {
+        // Ignore
+      }
+      try {
+        navigator.vibrate?.([70, 35, 70]);
+      } catch {
+        // Ignore
+      }
       triggerIncomingHitFx();
       return next;
     });
@@ -525,12 +633,20 @@ export function GameScreen({
           if (!mountedRef.current) break;
           setSimpleMode(check.usedFallback);
           if (check.found) {
-            sound.playHit();
+            try {
+              sound.playHit();
+            } catch {
+              // Ignore
+            }
             setImpactBurstSeq((s) => s + 1);
             setPracticeScore((s) => s + 1);
             setTransientReticle('hit', 'HIT', 650);
           } else {
-            sound.playMiss();
+            try {
+              sound.playMiss();
+            } catch {
+              // Ignore
+            }
             setTransientReticle(
               'miss',
               check.usedFallback ? 'Wrong shirt' : 'No target',
@@ -550,7 +666,11 @@ export function GameScreen({
         setSimpleMode(result.usedFallback);
 
         if (result.hit && result.matchedPlayer) {
-          sound.playHit();
+          try {
+            sound.playHit();
+          } catch {
+            // Ignore
+          }
           setImpactBurstSeq((s) => s + 1);
           setTransientReticle('hit', 'HIT', 650);
           onHitClaimRef.current(
@@ -559,12 +679,18 @@ export function GameScreen({
             job.shotId
           );
         } else {
-          sound.playMiss();
+          try {
+            sound.playMiss();
+          } catch {
+            // Ignore
+          }
           const label =
             result.reason === 'color_mismatch' ? 'Wrong shirt' : 'No target';
           setTransientReticle('miss', label, 650);
         }
       }
+    } catch {
+      // Never let a frame detection error interrupt the live camera or match loop
     } finally {
       processingQueueRef.current = false;
     }
@@ -584,7 +710,11 @@ export function GameScreen({
 
   // Instant non-blocking fire triggered on onPointerDown
   const handleFire = useCallback(() => {
-    sound.unlock();
+    try {
+      sound.unlock();
+    } catch {
+      // Ignore
+    }
 
     const currentMode = modeRef.current;
     const currentMe = meRef.current;
@@ -595,7 +725,11 @@ export function GameScreen({
 
     if (reloadingRef.current) return;
     if (ammoRef.current <= 0) {
-      sound.playEmpty();
+      try {
+        sound.playEmpty();
+      } catch {
+        // Ignore
+      }
       startReload();
       return;
     }
@@ -620,8 +754,16 @@ export function GameScreen({
       setCrosshairBloom(false);
     }, 85);
 
-    sound.playShot();
-    navigator.vibrate?.(25);
+    try {
+      sound.playShot();
+    } catch {
+      // Ignore
+    }
+    try {
+      navigator.vibrate?.(25);
+    } catch {
+      // Ignore
+    }
 
     if (nextAmmo === 0) {
       if (autoReloadTimerRef.current) window.clearTimeout(autoReloadTimerRef.current);
@@ -638,7 +780,11 @@ export function GameScreen({
         return Math.hypot(dx, dy) <= 15;
       });
       if (hitIdx >= 0) {
-        sound.playHit();
+        try {
+          sound.playHit();
+        } catch {
+          // Ignore
+        }
         setImpactBurstSeq((s) => s + 1);
         setPracticeScore((s) => s + 1);
         setTransientReticle('hit', 'HIT', 650);
@@ -736,7 +882,7 @@ export function GameScreen({
         handleFire();
       }}
       disabled={mode === 'multiplayer' && (!me || !me.alive)}
-      className="flex h-[78px] w-[78px] shrink-0 touch-manipulation items-center justify-center rounded-full border-[3px] border-[#C81E2B] bg-[#0D0D0F]/45 text-[11px] font-extrabold tracking-[0.16em] text-white uppercase backdrop-blur-[2px] transition-transform active:scale-92 disabled:opacity-35"
+      className="flex h-[78px] w-[78px] shrink-0 touch-manipulation items-center justify-center rounded-full border-[3px] border-[#C81E2B] bg-[#0D0D0F]/55 text-[11px] font-extrabold tracking-[0.16em] text-white uppercase transition-transform active:scale-92 disabled:opacity-35"
       aria-label="Fire"
     >
       <span className="flex h-[62px] w-[62px] items-center justify-center rounded-full bg-[#C81E2B] shadow-[0_0_24px_rgba(200,30,43,0.45)]">
@@ -757,7 +903,7 @@ export function GameScreen({
             type="button"
             onClick={startReload}
             disabled={reloading || ammo >= MAG_SIZE}
-            className="inline-flex min-h-[40px] items-center gap-1.5 text-[12px] font-bold tracking-[0.08em] text-white uppercase drop-shadow-[0_1px_6px_rgba(0,0,0,0.85)] disabled:opacity-50"
+            className="inline-flex min-h-[40px] items-center gap-1.5 text-[12px] font-bold tracking-[0.08em] text-white uppercase [text-shadow:0_1px_5px_rgba(0,0,0,0.9)] disabled:opacity-50"
           >
             <RotateCw
               className={`h-3.5 w-3.5 shrink-0 ${reloading ? 'animate-spin' : ''}`}
@@ -771,7 +917,7 @@ export function GameScreen({
           <button
             type="button"
             onClick={() => void toggleTorch()}
-            className="flex h-10 w-10 items-center justify-center text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.85)]"
+            className="flex h-10 w-10 items-center justify-center text-white"
             aria-label="Toggle flashlight"
           >
             {torchOn ? (
@@ -787,7 +933,7 @@ export function GameScreen({
             type="button"
             onClick={startReload}
             disabled={reloading || ammo >= MAG_SIZE}
-            className="inline-flex min-h-[40px] items-center gap-1.5 text-[12px] font-bold tracking-[0.08em] text-white uppercase drop-shadow-[0_1px_6px_rgba(0,0,0,0.85)] disabled:opacity-50"
+            className="inline-flex min-h-[40px] items-center gap-1.5 text-[12px] font-bold tracking-[0.08em] text-white uppercase [text-shadow:0_1px_5px_rgba(0,0,0,0.9)] disabled:opacity-50"
           >
             <RotateCw
               className={`h-3.5 w-3.5 shrink-0 ${reloading ? 'animate-spin' : ''}`}
@@ -799,7 +945,7 @@ export function GameScreen({
       </div>
 
       {/* Compact numeric + slim progress bar for 20-round magazine (fits 360px cleanly) */}
-      <div className="flex flex-col gap-1.5 drop-shadow-[0_1px_5px_rgba(0,0,0,0.9)]">
+      <div className="flex flex-col gap-1.5 [text-shadow:0_1px_5px_rgba(0,0,0,0.9)]">
         <div
           className={`flex items-baseline gap-1 font-mono tabular-nums ${
             alignRight ? 'justify-end' : 'justify-start'
@@ -828,43 +974,63 @@ export function GameScreen({
     </div>
   );
 
-  const shakeClass =
-    viewportShake.kind === 'damage'
-      ? 'animate-damage-shake'
-      : viewportShake.kind === 'shot'
-        ? 'animate-screen-shake'
-        : '';
-
   const tickOffset = crosshairBloom ? 6 : 0;
 
   return (
-    <div className="match-lock fixed inset-0 z-40 h-[100dvh] w-full max-w-full overflow-hidden bg-[#0D0D0F] text-white select-none">
-      {/* Shaking Gameplay Viewport Layer (Camera + Virtual Targets + Pistol) */}
+    <div className="match-lock fixed inset-0 z-0 h-[100dvh] w-full max-w-full bg-[#000] text-white select-none">
+      {/* z-0: Direct-sibling live <video> — NEVER wrapped in shake/transform/filter/overflow ancestors */}
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted
+        className="pointer-events-none fixed inset-0 z-0 h-full w-full object-cover"
+      />
+
+      {/* Camera error fallback (only shown if permission blocked / unavailable) */}
+      {cameraError && (
+        <div className="fixed inset-0 z-5 flex flex-col items-center justify-center bg-[#141417]/95 px-6 text-center">
+          <Camera className="mb-3 h-10 w-10 text-white/40" strokeWidth={1.5} />
+          <p className="max-w-xs text-sm leading-relaxed text-white/80">
+            {cameraError}
+          </p>
+        </div>
+      )}
+
+      {/* Minimal recovery button — completely hidden while camera is working */}
+      {cameraNeedsTap && !cameraError && (
+        <div className="fixed inset-0 z-30 flex items-center justify-center bg-transparent pointer-events-none">
+          <button
+            type="button"
+            onClick={handleManualRestoreCamera}
+            className="pointer-events-auto rounded-[6px] bg-[#0D0D0F]/85 px-4 py-2.5 text-[12px] font-bold tracking-[0.08em] text-white uppercase border border-white/25"
+          >
+            Tap to restore camera
+          </button>
+        </div>
+      )}
+
+      {/* z-10: Subtle top & bottom rgba scrims (no backdrop-filter, no mix-blend-mode, no filter) */}
+      <div className="pointer-events-none fixed inset-x-0 top-0 z-10 h-28 bg-gradient-to-b from-black/68 via-black/24 to-transparent" />
+      <div className="pointer-events-none fixed inset-x-0 bottom-0 z-10 h-44 bg-gradient-to-t from-black/72 via-black/26 to-transparent" />
+
+      {/* z-10: Progressive Corner/Edge Blood Splatter + Hit Splash + Impact Burst (strictly bg-transparent) */}
+      <DamageOverlay
+        hpPercent={hpPercent}
+        enabled={localSettings.hitFxEnabled}
+        hitSplashSeq={hitSplashSeq}
+        hitSplashCorner={hitSplashCorner}
+        impactBurstSeq={impactBurstSeq}
+      />
+
+      {/* z-20: Isolated Shake Wrapper — Practice Targets + Crosshair + Weapon SVG (strictly bg-transparent) */}
       <div
-        key={`shake-${viewportShake.seq}`}
-        className={`relative h-full w-full ${shakeClass}`}
+        ref={shakeLayerRef}
+        className="pointer-events-none fixed inset-0 z-20 bg-transparent"
       >
-        {/* Live Camera Feed — always mounted unconditionally so video surface never resets */}
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted
-          className="absolute inset-0 z-0 h-full w-full bg-black object-cover"
-        />
-
-        {cameraError && (
-          <div className="absolute inset-0 z-5 flex flex-col items-center justify-center bg-[#141417]/95 px-6 text-center">
-            <Camera className="mb-3 h-10 w-10 text-white/40" strokeWidth={1.5} />
-            <p className="max-w-xs text-sm leading-relaxed text-white/80">
-              {cameraError}
-            </p>
-          </div>
-        )}
-
         {/* Practice Mode Virtual Moving Targets */}
         {mode === 'practice' && practiceView === 'targets' && (
-          <div className="pointer-events-none fixed inset-0 z-10 overflow-hidden">
+          <div className="pointer-events-none fixed inset-0 bg-transparent overflow-hidden">
             {practiceTargets.map((t) => (
               <div
                 key={t.id}
@@ -887,6 +1053,95 @@ export function GameScreen({
           </div>
         )}
 
+        {/* Center Precision Lens Reticle (88px outer ring, 14px ticks, 4px dot — dark SVG backing instead of CSS filter) */}
+        <div className="pointer-events-none fixed top-1/2 left-1/2 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center bg-transparent">
+          <svg
+            width="140"
+            height="140"
+            viewBox="0 0 140 140"
+            fill="none"
+            className="overflow-visible"
+            aria-hidden="true"
+          >
+            {/* Dark halo outline strokes for crisp visibility over bright walls without CSS filter */}
+            <circle cx="70" cy="70" r="44" stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" />
+            <line x1="70" y1={7 - tickOffset} x2="70" y2={21 - tickOffset} stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" strokeLinecap="square" />
+            <line x1="70" y1={119 + tickOffset} x2="70" y2={133 + tickOffset} stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" strokeLinecap="square" />
+            <line x1={7 - tickOffset} y1="70" x2={21 - tickOffset} y2="70" stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" strokeLinecap="square" />
+            <line x1={119 + tickOffset} y1="70" x2={133 + tickOffset} y2="70" stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" strokeLinecap="square" />
+            <circle cx="70" cy="70" r="3" fill="rgba(0,0,0,0.6)" />
+
+            {/* Crisp foreground reticle */}
+            <circle
+              cx="70"
+              cy="70"
+              r="44"
+              stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.92)'}
+              strokeWidth={reticle.kind === 'hit' ? '2.25' : '1.75'}
+              className="transition-all duration-75"
+            />
+            <line
+              x1="70"
+              y1={7 - tickOffset}
+              x2="70"
+              y2={21 - tickOffset}
+              stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
+              strokeWidth="1.75"
+              strokeLinecap="square"
+              className="transition-all duration-75"
+            />
+            <line
+              x1="70"
+              y1={119 + tickOffset}
+              x2="70"
+              y2={133 + tickOffset}
+              stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
+              strokeWidth="1.75"
+              strokeLinecap="square"
+              className="transition-all duration-75"
+            />
+            <line
+              x1={7 - tickOffset}
+              y1="70"
+              x2={21 - tickOffset}
+              y2="70"
+              stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
+              strokeWidth="1.75"
+              strokeLinecap="square"
+              className="transition-all duration-75"
+            />
+            <line
+              x1={119 + tickOffset}
+              y1="70"
+              x2={133 + tickOffset}
+              y2="70"
+              stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
+              strokeWidth="1.75"
+              strokeLinecap="square"
+              className="transition-all duration-75"
+            />
+            <circle
+              cx="70"
+              cy="70"
+              r="2"
+              fill={reticle.kind === 'hit' ? '#C81E2B' : '#FFFFFF'}
+            />
+          </svg>
+
+          {reticle.label && reticle.kind !== 'idle' && (
+            <div
+              key={`lbl-${reticle.seq}`}
+              className={`absolute top-full mt-1 whitespace-nowrap rounded-sm px-2 py-0.5 text-[11px] font-bold tracking-[0.08em] uppercase ${
+                reticle.kind === 'hit'
+                  ? 'bg-[#C81E2B]/90 text-white'
+                  : 'bg-[#0D0D0F]/68 text-white/95'
+              }`}
+            >
+              {reticle.label}
+            </div>
+          )}
+        </div>
+
         {/* Realistic First-Person Tactical Pistol & Muzzle Fire System */}
         <TacticalPistol
           shotSeq={recoilSeq}
@@ -895,22 +1150,9 @@ export function GameScreen({
         />
       </div>
 
-      {/* Subtle top & bottom scrim gradients strictly along edges */}
-      <div className="pointer-events-none fixed inset-x-0 top-0 z-12 h-28 bg-gradient-to-b from-black/70 via-black/28 to-transparent" />
-      <div className="pointer-events-none fixed inset-x-0 bottom-0 z-12 h-44 bg-gradient-to-t from-black/75 via-black/30 to-transparent" />
-
-      {/* Progressive Corner/Edge Blood Splatter + Hit Splash + Impact Burst (strictly below HUD) */}
-      <DamageOverlay
-        hpPercent={hpPercent}
-        enabled={localSettings.hitFxEnabled}
-        hitSplashSeq={hitSplashSeq}
-        hitSplashCorner={hitSplashCorner}
-        impactBurstSeq={impactBurstSeq}
-      />
-
       {/* Reconnecting text banner */}
       {mode === 'multiplayer' && !isHost && selfQuality === 'reconnecting' && (
-        <div className="fixed top-16 left-1/2 z-30 -translate-x-1/2 text-[12px] font-bold tracking-[0.1em] text-[#FF8C94] uppercase drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)]">
+        <div className="fixed top-16 left-1/2 z-30 -translate-x-1/2 text-[12px] font-bold tracking-[0.1em] text-[#FF8C94] uppercase [text-shadow:0_1px_5px_rgba(0,0,0,0.9)]">
           Reconnecting...
         </div>
       )}
@@ -918,7 +1160,7 @@ export function GameScreen({
       {/* Top HUD — guaranteed left/right safe padding (never clips at 360px) */}
       <header className="hud-safe-top hud-safe-x fixed inset-x-0 top-0 z-30 flex w-full max-w-full min-w-0 items-center justify-between gap-2">
         {mode === 'multiplayer' && me ? (
-          <div className="flex min-w-0 items-center gap-3.5 drop-shadow-[0_1px_6px_rgba(0,0,0,0.85)]">
+          <div className="flex min-w-0 items-center gap-3.5 [text-shadow:0_1px_5px_rgba(0,0,0,0.9)]">
             <div className="flex items-center gap-2">
               <span
                 className="h-2 w-2 shrink-0 rounded-full bg-[#C81E2B]"
@@ -948,7 +1190,7 @@ export function GameScreen({
             )}
           </div>
         ) : (
-          <div className="flex min-w-0 items-center gap-2.5 drop-shadow-[0_1px_6px_rgba(0,0,0,0.85)]">
+          <div className="flex min-w-0 items-center gap-2.5 [text-shadow:0_1px_5px_rgba(0,0,0,0.9)]">
             <span className="shrink-0 font-mono text-[13px] font-bold tabular-nums text-white">
               {practiceScore}/{practiceShots}
             </span>
@@ -979,7 +1221,7 @@ export function GameScreen({
           </div>
         )}
 
-        <div className="flex shrink-0 items-center gap-2.5 drop-shadow-[0_1px_6px_rgba(0,0,0,0.85)]">
+        <div className="flex shrink-0 items-center gap-2.5 [text-shadow:0_1px_5px_rgba(0,0,0,0.9)]">
           {mode === 'practice' && (
             <button
               type="button"
@@ -1050,7 +1292,7 @@ export function GameScreen({
 
       {/* Practice Mode HP Indicator (only when damaged so user sees exact injury tier) */}
       {mode === 'practice' && practiceHp < 100 && (
-        <div className="pointer-events-none hud-safe-x fixed top-[60px] left-0 z-25 flex items-center gap-2 drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)]">
+        <div className="pointer-events-none hud-safe-x fixed top-[60px] left-0 z-30 flex items-center gap-2 [text-shadow:0_1px_5px_rgba(0,0,0,0.9)]">
           <span
             className="h-2 w-2 rounded-full bg-[#C81E2B]"
             aria-hidden="true"
@@ -1063,94 +1305,10 @@ export function GameScreen({
 
       {/* Simple Color Mode subtle text */}
       {simpleMode && (
-        <div className="pointer-events-none hud-safe-x fixed top-[82px] left-0 z-20 text-[10px] font-semibold tracking-[0.12em] text-white/75 uppercase drop-shadow">
+        <div className="pointer-events-none hud-safe-x fixed top-[82px] left-0 z-30 text-[10px] font-semibold tracking-[0.12em] text-white/75 uppercase [text-shadow:0_1px_4px_rgba(0,0,0,0.9)]">
           Simple Color Mode
         </div>
       )}
-
-      {/* Center Precision Lens Reticle (88px outer ring, 14px ticks, 4px dot) */}
-      <div className="pointer-events-none fixed top-1/2 left-1/2 z-20 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center">
-        <svg
-          width="140"
-          height="140"
-          viewBox="0 0 140 140"
-          fill="none"
-          className="overflow-visible [filter:drop-shadow(0_0_2.5px_rgba(0,0,0,0.85))]"
-          aria-hidden="true"
-        >
-          <circle
-            cx="70"
-            cy="70"
-            r="44"
-            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.92)'}
-            strokeWidth={reticle.kind === 'hit' ? '2.25' : '1.75'}
-            className="transition-all duration-75"
-          />
-          {/* Top Tick (14px) */}
-          <line
-            x1="70"
-            y1={7 - tickOffset}
-            x2="70"
-            y2={21 - tickOffset}
-            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
-            strokeWidth="1.75"
-            strokeLinecap="square"
-            className="transition-all duration-75"
-          />
-          {/* Bottom Tick (14px) */}
-          <line
-            x1="70"
-            y1={119 + tickOffset}
-            x2="70"
-            y2={133 + tickOffset}
-            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
-            strokeWidth="1.75"
-            strokeLinecap="square"
-            className="transition-all duration-75"
-          />
-          {/* Left Tick (14px) */}
-          <line
-            x1={7 - tickOffset}
-            y1="70"
-            x2={21 - tickOffset}
-            y2="70"
-            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
-            strokeWidth="1.75"
-            strokeLinecap="square"
-            className="transition-all duration-75"
-          />
-          {/* Right Tick (14px) */}
-          <line
-            x1={119 + tickOffset}
-            y1="70"
-            x2={133 + tickOffset}
-            y2="70"
-            stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
-            strokeWidth="1.75"
-            strokeLinecap="square"
-            className="transition-all duration-75"
-          />
-          <circle
-            cx="70"
-            cy="70"
-            r="2"
-            fill={reticle.kind === 'hit' ? '#C81E2B' : '#FFFFFF'}
-          />
-        </svg>
-
-        {reticle.label && reticle.kind !== 'idle' && (
-          <div
-            key={`lbl-${reticle.seq}`}
-            className={`absolute top-full mt-1 whitespace-nowrap rounded-sm px-2 py-0.5 text-[11px] font-bold tracking-[0.08em] uppercase backdrop-blur-[2px] ${
-              reticle.kind === 'hit'
-                ? 'bg-[#C81E2B]/85 text-white'
-                : 'bg-black/55 text-white/95'
-            }`}
-          >
-            {reticle.label}
-          </div>
-        )}
-      </div>
 
       {/* Host Dispute Prompt */}
       {isHost && disputeAlerts.length > 0 && (
@@ -1319,7 +1477,7 @@ export function GameScreen({
 
       {/* Knocked Out / Respawn Overlay */}
       {mode === 'multiplayer' && me && !me.alive && room && (
-        <div className="fixed inset-0 z-35 flex w-full max-w-full flex-col justify-center bg-[#FAFAFB]/96 px-5 text-[#0D0D0F] backdrop-blur-sm">
+        <div className="fixed inset-0 z-35 flex w-full max-w-full flex-col justify-center bg-[#FAFAFB]/96 px-5 text-[#0D0D0F]">
           <div className="mx-auto w-full max-w-md min-w-0">
             <p className="text-[11px] font-bold tracking-[0.14em] text-[#C81E2B] uppercase">
               {respawnCountdown !== null ? 'Knocked out' : 'Eliminated'}
