@@ -1,17 +1,9 @@
-import { ChevronDown, ChevronUp, RotateCcw, X } from 'lucide-react';
-import { useState } from 'react';
-import {
-  AdvancedNetworkConfig,
-  LocalSettings,
-  MatchDurationOption,
-} from '../types';
+import { Check, X } from 'lucide-react';
+import { useEffect } from 'react';
+import { usePwaInstall } from '../hooks/usePwaInstall';
 import { ConnectionMode } from '../lib/network';
-import {
-  loadNetworkConfig,
-  resetNetworkConfig,
-  saveNetworkConfig,
-} from '../lib/storage';
-import { InstallAppRow } from './InstallAppRow';
+import { sound } from '../lib/sound';
+import { LocalSettings, MatchDurationOption } from '../types';
 
 interface SettingsModalProps {
   settings: LocalSettings;
@@ -23,452 +15,323 @@ interface SettingsModalProps {
 const HP_OPTIONS = [50, 75, 100, 150];
 const DAMAGE_OPTIONS = [5, 10, 15, 20, 25];
 const DURATION_OPTIONS: { label: string; value: MatchDurationOption }[] = [
-  { label: '1 min', value: 60 },
-  { label: '3 min', value: 180 },
-  { label: '5 min', value: 300 },
+  { label: '1m', value: 60 },
+  { label: '3m', value: 180 },
+  { label: '5m', value: 300 },
   { label: 'Open', value: 0 },
 ];
+
+interface ToggleRowProps {
+  title: string;
+  subtitle: string;
+  value: boolean;
+  onChange: (next: boolean) => void;
+}
+
+function ToggleRow({ title, subtitle, value, onChange }: ToggleRowProps) {
+  return (
+    <div className="flex items-center justify-between gap-4 border-b border-[#E5E6EA] py-3.5">
+      <div className="min-w-0 flex-1">
+        <p className="text-[15px] font-medium leading-snug text-[#0D0D0F]">
+          {title}
+        </p>
+        <p className="mt-0.5 text-[12.5px] leading-snug text-[#6B7280]">
+          {subtitle}
+        </p>
+      </div>
+      <div className="inline-flex shrink-0 items-center rounded-lg bg-[#EFEFF2] p-[3px]">
+        <button
+          type="button"
+          aria-pressed={value}
+          onClick={() => {
+            sound.unlock();
+            sound.playLock();
+            onChange(true);
+          }}
+          className={`h-8 min-w-[44px] rounded-md px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors duration-150 ${
+            value
+              ? 'bg-[#0D0D0F] text-[#FAFAFB]'
+              : 'text-[#6B7280] active:text-[#0D0D0F]'
+          }`}
+        >
+          On
+        </button>
+        <button
+          type="button"
+          aria-pressed={!value}
+          onClick={() => {
+            sound.unlock();
+            sound.playLock();
+            onChange(false);
+          }}
+          className={`h-8 min-w-[44px] rounded-md px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors duration-150 ${
+            !value
+              ? 'bg-[#0D0D0F] text-[#FAFAFB]'
+              : 'text-[#6B7280] active:text-[#0D0D0F]'
+          }`}
+        >
+          Off
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export function SettingsModal({
   settings,
   onUpdateSettings,
   onClose,
 }: SettingsModalProps) {
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [netConfig, setNetConfig] = useState<AdvancedNetworkConfig>(() =>
-    loadNetworkConfig()
-  );
-  const [netSavedNote, setNetSavedNote] = useState<string | null>(null);
+  const {
+    isInstalled,
+    isIOS,
+    isInAppOrEmbedded,
+    installedNote,
+    triggerInstall,
+    showGuide,
+    setShowGuide,
+  } = usePwaInstall();
 
-  const handleSaveNetwork = () => {
-    saveNetworkConfig(netConfig);
-    setNetSavedNote('Saved for your next room.');
-    window.setTimeout(() => setNetSavedNote(null), 2400);
-  };
+  // Close on Escape key press
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
 
-  const handleResetNetwork = () => {
-    const clean = resetNetworkConfig();
-    setNetConfig(clean);
-    setNetSavedNote('Back to default settings.');
-    window.setTimeout(() => setNetSavedNote(null), 2400);
-  };
+  const guideText = isIOS
+    ? "Tap Share, then 'Add to Home Screen'."
+    : isInAppOrEmbedded
+      ? "Open this site in Chrome, tap the 3-dot menu (⋮), then tap 'Install app' or 'Add to Home screen'."
+      : "Tap the 3-dot menu (⋮) in your browser, then tap 'Install app' or 'Add to Home screen'.";
 
   return (
     <div
-      className="fixed inset-0 z-50 flex w-full max-w-full flex-col overflow-x-hidden bg-[#FAFAFB] text-[#0D0D0F]"
+      className="fixed inset-0 z-50 flex h-[100dvh] w-full max-w-full flex-col overflow-hidden bg-[#FAFAFB] text-[#0D0D0F]"
+      style={{
+        paddingTop: 'env(safe-area-inset-top, 0px)',
+        paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+        paddingLeft: 'max(20px, env(safe-area-inset-left, 0px))',
+        paddingRight: 'max(20px, env(safe-area-inset-right, 0px))',
+      }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-title"
     >
-      {/* Clean Full-Width Sheet Header */}
-      <header className="safe-top safe-x mx-auto flex w-full max-w-md min-w-0 items-center justify-between border-b border-[#E5E6EA] px-5 py-4">
-        <h2
-          id="settings-title"
-          className="text-[18px] font-extrabold tracking-[-0.025em] text-[#0D0D0F]"
-        >
-          Settings
-        </h2>
-        <button
-          type="button"
-          onClick={onClose}
-          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[4px] text-[#5D6068] transition-colors hover:text-[#0D0D0F]"
-          aria-label="Close settings"
-        >
-          <X className="h-5 w-5" strokeWidth={1.8} />
-        </button>
-      </header>
+      <div className="mx-auto flex h-full w-full max-w-[480px] min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Sticky Header with 1px hairline */}
+        <header className="flex w-full shrink-0 items-center justify-between border-b border-[#E5E6EA] py-3 sm:py-4 landscape-short:py-2.5">
+          <h2
+            id="settings-title"
+            className="text-[20px] font-semibold leading-none tracking-[-0.02em] text-[#0D0D0F]"
+          >
+            Settings
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="-mr-2 flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#0D0D0F] transition-colors active:bg-[#EFEFF2]"
+            aria-label="Close settings"
+          >
+            <X className="h-5 w-5" strokeWidth={2} />
+          </button>
+        </header>
 
-      <div className="safe-bottom safe-x mx-auto w-full max-w-md min-w-0 flex-1 overflow-y-auto px-5 pb-10">
-        <div className="divide-y divide-[#E5E6EA]">
-          {/* Sound Toggle */}
-          <div className="flex min-w-0 items-center justify-between gap-4 py-5">
-            <div className="min-w-0">
-              <p className="text-[14px] font-semibold text-[#0D0D0F]">
-                Sound effects
-              </p>
-              <p className="mt-0.5 break-words text-[12px] text-[#5D6068]">
-                Shots, reload clicks, hit impacts
-              </p>
-            </div>
-            <div className="flex shrink-0 items-center gap-4 text-[13px] font-bold">
-              <button
-                type="button"
-                onClick={() => onUpdateSettings({ ...settings, muted: false })}
-                className={`min-h-[40px] border-b-2 px-1 transition-colors ${
-                  !settings.muted
-                    ? 'border-[#0D0D0F] text-[#0D0D0F]'
-                    : 'border-transparent text-[#8B8E96]'
-                }`}
-              >
-                On
-              </button>
-              <button
-                type="button"
-                onClick={() => onUpdateSettings({ ...settings, muted: true })}
-                className={`min-h-[40px] border-b-2 px-1 transition-colors ${
-                  settings.muted
-                    ? 'border-[#0D0D0F] text-[#0D0D0F]'
-                    : 'border-transparent text-[#8B8E96]'
-                }`}
-              >
-                Off
-              </button>
-            </div>
-          </div>
-
-          {/* Handedness Toggle */}
-          <div className="flex min-w-0 items-center justify-between gap-4 py-5">
-            <div className="min-w-0">
-              <p className="text-[14px] font-semibold text-[#0D0D0F]">
-                Left-handed trigger
-              </p>
-              <p className="mt-0.5 break-words text-[12px] text-[#5D6068]">
-                Places fire button on the left thumb
-              </p>
-            </div>
-            <div className="flex shrink-0 items-center gap-4 text-[13px] font-bold">
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateSettings({ ...settings, leftHanded: true })
+        {/* Scrollable Body */}
+        <div className="flex-1 overflow-y-auto overscroll-contain pb-8">
+          {/* Section 1: Audio & Controls */}
+          <section>
+            <h3 className="pt-6 pb-2 text-[11px] font-semibold tracking-[0.12em] text-[#6B7280] uppercase">
+              Audio &amp; Controls
+            </h3>
+            <div>
+              <ToggleRow
+                title="Sound effects"
+                subtitle="Shots, reload clicks, hit impacts"
+                value={!settings.muted}
+                onChange={(on) => onUpdateSettings({ ...settings, muted: !on })}
+              />
+              <ToggleRow
+                title="Left-handed trigger"
+                subtitle="Places fire button on the left thumb"
+                value={settings.leftHanded}
+                onChange={(on) =>
+                  onUpdateSettings({ ...settings, leftHanded: on })
                 }
-                className={`min-h-[40px] border-b-2 px-1 transition-colors ${
-                  settings.leftHanded
-                    ? 'border-[#0D0D0F] text-[#0D0D0F]'
-                    : 'border-transparent text-[#8B8E96]'
-                }`}
-              >
-                On
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateSettings({ ...settings, leftHanded: false })
+              />
+              <ToggleRow
+                title="Hit & Injury FX"
+                subtitle="Edge splatter feedback and impact bursts"
+                value={settings.hitFxEnabled}
+                onChange={(on) =>
+                  onUpdateSettings({ ...settings, hitFxEnabled: on })
                 }
-                className={`min-h-[40px] border-b-2 px-1 transition-colors ${
-                  !settings.leftHanded
-                    ? 'border-[#0D0D0F] text-[#0D0D0F]'
-                    : 'border-transparent text-[#8B8E96]'
-                }`}
-              >
-                Off
-              </button>
+              />
             </div>
-          </div>
+          </section>
 
-          {/* Hit & Injury FX Toggle */}
-          <div className="flex min-w-0 items-center justify-between gap-4 py-5">
-            <div className="min-w-0">
-              <p className="text-[14px] font-semibold text-[#0D0D0F]">
-                Hit &amp; Injury FX
-              </p>
-              <p className="mt-0.5 break-words text-[12px] text-[#5D6068]">
-                Edge splatter feedback and impact bursts
-              </p>
-            </div>
-            <div className="flex shrink-0 items-center gap-4 text-[13px] font-bold">
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateSettings({ ...settings, hitFxEnabled: true })
-                }
-                className={`min-h-[40px] border-b-2 px-1 transition-colors ${
-                  settings.hitFxEnabled
-                    ? 'border-[#0D0D0F] text-[#0D0D0F]'
-                    : 'border-transparent text-[#8B8E96]'
-                }`}
-              >
-                On
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateSettings({ ...settings, hitFxEnabled: false })
-                }
-                className={`min-h-[40px] border-b-2 px-1 transition-colors ${
-                  !settings.hitFxEnabled
-                    ? 'border-[#0D0D0F] text-[#0D0D0F]'
-                    : 'border-transparent text-[#8B8E96]'
-                }`}
-              >
-                Off
-              </button>
-            </div>
-          </div>
-
-          {/* Default Starting Health */}
-          <div className="py-5">
-            <p className="mb-3 text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase">
-              Default starting health
-            </p>
-            <div className="grid grid-cols-4 gap-2">
-              {HP_OPTIONS.map((val) => {
-                const active = settings.defaultMaxHp === val;
-                return (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() =>
-                      onUpdateSettings({ ...settings, defaultMaxHp: val })
-                    }
-                    className={`min-h-[42px] min-w-0 rounded-[4px] font-mono text-[13px] font-semibold tabular-nums transition-colors ${
-                      active
-                        ? 'bg-[#0D0D0F] text-white'
-                        : 'border-b border-[#C8CBD2] bg-transparent text-[#5D6068] hover:text-[#0D0D0F]'
-                    }`}
-                  >
-                    {val}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Default Damage */}
-          <div className="py-5">
-            <p className="mb-3 text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase">
-              Default damage per hit
-            </p>
-            <div className="grid grid-cols-5 gap-2">
-              {DAMAGE_OPTIONS.map((val) => {
-                const active = settings.defaultDamage === val;
-                return (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() =>
-                      onUpdateSettings({ ...settings, defaultDamage: val })
-                    }
-                    className={`min-h-[42px] min-w-0 rounded-[4px] font-mono text-[13px] font-semibold tabular-nums transition-colors ${
-                      active
-                        ? 'bg-[#0D0D0F] text-white'
-                        : 'border-b border-[#C8CBD2] bg-transparent text-[#5D6068] hover:text-[#0D0D0F]'
-                    }`}
-                  >
-                    {val}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Default Match Length */}
-          <div className="py-5">
-            <p className="mb-3 text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase">
-              Default match length
-            </p>
-            <div className="grid grid-cols-4 gap-2">
-              {DURATION_OPTIONS.map((opt) => {
-                const active = settings.defaultDurationSec === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() =>
-                      onUpdateSettings({
-                        ...settings,
-                        defaultDurationSec: opt.value,
-                      })
-                    }
-                    className={`min-h-[42px] min-w-0 rounded-[4px] px-1 text-[12px] font-semibold transition-colors ${
-                      active
-                        ? 'bg-[#0D0D0F] text-white'
-                        : 'border-b border-[#C8CBD2] bg-transparent text-[#5D6068] hover:text-[#0D0D0F]'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Zero-Card Install App Row (auto-hides when installed) */}
-          <InstallAppRow variant="settings" />
-
-          {/* Collapsible Advanced Network */}
-          <div className="py-5">
-            <button
-              type="button"
-              onClick={() => setAdvancedOpen((prev) => !prev)}
-              className="flex min-h-[44px] w-full min-w-0 items-center justify-between gap-3 text-left"
-              aria-expanded={advancedOpen}
-            >
-              <div className="min-w-0">
-                <p className="text-[14px] font-semibold text-[#0D0D0F]">
-                  Advanced Network
+          {/* Section 2: Match Defaults */}
+          <section>
+            <h3 className="pt-6 pb-2 text-[11px] font-semibold tracking-[0.12em] text-[#6B7280] uppercase">
+              Match Defaults
+            </h3>
+            <div>
+              {/* Starting Health */}
+              <div className="border-b border-[#E5E6EA] py-4">
+                <p className="mb-2.5 text-[14px] font-medium text-[#0D0D0F]">
+                  Starting health
                 </p>
-                <p className="mt-0.5 break-words text-[12px] text-[#5D6068]">
-                  Optional relay helper if mobile data blocks rooms
-                </p>
+                <div className="grid w-full grid-cols-4 rounded-lg bg-[#EFEFF2] p-[3px]">
+                  {HP_OPTIONS.map((val) => {
+                    const active = settings.defaultMaxHp === val;
+                    return (
+                      <button
+                        key={val}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          sound.unlock();
+                          sound.playLock();
+                          onUpdateSettings({ ...settings, defaultMaxHp: val });
+                        }}
+                        className={`flex h-10 items-center justify-center rounded-md text-[13px] font-medium whitespace-nowrap tabular-nums transition-colors duration-150 ${
+                          active
+                            ? 'bg-[#0D0D0F] text-[#FAFAFB]'
+                            : 'text-[#52525B] active:bg-[#E4E4E7]'
+                        }`}
+                      >
+                        {val}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              {advancedOpen ? (
-                <ChevronUp className="h-5 w-5 shrink-0 text-[#5D6068]" />
-              ) : (
-                <ChevronDown className="h-5 w-5 shrink-0 text-[#5D6068]" />
-              )}
-            </button>
 
-            {advancedOpen && (
-              <div className="mt-5 space-y-5 border-t border-[#E5E6EA] pt-5">
-                <p className="break-words text-[12px] leading-relaxed text-[#5D6068]">
-                  Most players can leave these blank. If friends on different
-                  mobile networks cannot connect, paste your optional relay
-                  details below.
+              {/* Damage Per Hit */}
+              <div className="border-b border-[#E5E6EA] py-4">
+                <p className="mb-2.5 text-[14px] font-medium text-[#0D0D0F]">
+                  Damage per hit
                 </p>
-
-                <div className="min-w-0">
-                  <label
-                    htmlFor="relay-url"
-                    className="block text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase"
-                  >
-                    Relay server address
-                  </label>
-                  <input
-                    id="relay-url"
-                    type="text"
-                    value={netConfig.relayUrl}
-                    onChange={(e) =>
-                      setNetConfig({ ...netConfig, relayUrl: e.target.value })
-                    }
-                    placeholder="turns:your-relay.example:443"
-                    className="mt-1 h-11 w-full min-w-0 max-w-full rounded-none border-0 border-b border-[#C8CBD2] bg-transparent px-0 py-2 text-sm text-[#0D0D0F] placeholder:text-[#9A9DA6] focus:border-[#0D0D0F] focus:outline-none"
-                  />
+                <div className="grid w-full grid-cols-5 rounded-lg bg-[#EFEFF2] p-[3px]">
+                  {DAMAGE_OPTIONS.map((val) => {
+                    const active = settings.defaultDamage === val;
+                    return (
+                      <button
+                        key={val}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          sound.unlock();
+                          sound.playLock();
+                          onUpdateSettings({ ...settings, defaultDamage: val });
+                        }}
+                        className={`flex h-10 items-center justify-center rounded-md text-[13px] font-medium whitespace-nowrap tabular-nums transition-colors duration-150 ${
+                          active
+                            ? 'bg-[#0D0D0F] text-[#FAFAFB]'
+                            : 'text-[#52525B] active:bg-[#E4E4E7]'
+                        }`}
+                      >
+                        {val}
+                      </button>
+                    );
+                  })}
                 </div>
+              </div>
 
-                <div className="grid min-w-0 grid-cols-2 gap-4">
-                  <div className="min-w-0">
-                    <label
-                      htmlFor="relay-user"
-                      className="block text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase"
-                    >
-                      Username
-                    </label>
-                    <input
-                      id="relay-user"
-                      type="text"
-                      value={netConfig.relayUsername}
-                      onChange={(e) =>
-                        setNetConfig({
-                          ...netConfig,
-                          relayUsername: e.target.value,
-                        })
-                      }
-                      placeholder="Optional"
-                      className="mt-1 h-11 w-full min-w-0 max-w-full rounded-none border-0 border-b border-[#C8CBD2] bg-transparent px-0 py-2 text-sm text-[#0D0D0F] placeholder:text-[#9A9DA6] focus:border-[#0D0D0F] focus:outline-none"
-                    />
+              {/* Match Length */}
+              <div className="border-b border-[#E5E6EA] py-4">
+                <p className="mb-2.5 text-[14px] font-medium text-[#0D0D0F]">
+                  Match length
+                </p>
+                <div className="grid w-full grid-cols-4 rounded-lg bg-[#EFEFF2] p-[3px]">
+                  {DURATION_OPTIONS.map((opt) => {
+                    const active = settings.defaultDurationSec === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          sound.unlock();
+                          sound.playLock();
+                          onUpdateSettings({
+                            ...settings,
+                            defaultDurationSec: opt.value,
+                          });
+                        }}
+                        className={`flex h-10 items-center justify-center rounded-md text-[13px] font-medium whitespace-nowrap tabular-nums transition-colors duration-150 ${
+                          active
+                            ? 'bg-[#0D0D0F] text-[#FAFAFB]'
+                            : 'text-[#52525B] active:bg-[#E4E4E7]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Section 3: App (Only if install action is available / not installed) */}
+          {!isInstalled && (
+            <section>
+              <h3 className="pt-6 pb-2 text-[11px] font-semibold tracking-[0.12em] text-[#6B7280] uppercase">
+                App
+              </h3>
+              <div className="border-b border-[#E5E6EA] py-3.5">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[15px] font-medium leading-snug text-[#0D0D0F]">
+                      Install app
+                    </p>
+                    <p className="mt-0.5 text-[12.5px] leading-snug text-[#6B7280]">
+                      {installedNote ?? 'Play fullscreen from your home screen'}
+                    </p>
                   </div>
-                  <div className="min-w-0">
-                    <label
-                      htmlFor="relay-pass"
-                      className="block text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase"
-                    >
-                      Password
-                    </label>
-                    <input
-                      id="relay-pass"
-                      type="password"
-                      value={netConfig.relayPassword}
-                      onChange={(e) =>
-                        setNetConfig({
-                          ...netConfig,
-                          relayPassword: e.target.value,
-                        })
-                      }
-                      placeholder="Optional"
-                      className="mt-1 h-11 w-full min-w-0 max-w-full rounded-none border-0 border-b border-[#C8CBD2] bg-transparent px-0 py-2 text-sm text-[#0D0D0F] placeholder:text-[#9A9DA6] focus:border-[#0D0D0F] focus:outline-none"
+                  {installedNote ? (
+                    <Check
+                      className="h-5 w-5 shrink-0 text-[#0D0D0F]"
+                      strokeWidth={2}
+                      aria-label="Installed"
                     />
-                  </div>
-                </div>
-
-                <div className="grid min-w-0 grid-cols-3 gap-4">
-                  <div className="col-span-2 min-w-0">
-                    <label
-                      htmlFor="room-host"
-                      className="block text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase"
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sound.unlock();
+                        sound.playLock();
+                        void triggerInstall();
+                      }}
+                      className="shrink-0 rounded-md bg-[#0D0D0F] px-3.5 py-2 text-xs font-medium whitespace-nowrap text-[#FAFAFB] transition-opacity active:opacity-80"
                     >
-                      Room server host
-                    </label>
-                    <input
-                      id="room-host"
-                      type="text"
-                      value={netConfig.peerHost}
-                      onChange={(e) =>
-                        setNetConfig({ ...netConfig, peerHost: e.target.value })
-                      }
-                      placeholder="Default"
-                      className="mt-1 h-11 w-full min-w-0 max-w-full rounded-none border-0 border-b border-[#C8CBD2] bg-transparent px-0 py-2 text-sm text-[#0D0D0F] placeholder:text-[#9A9DA6] focus:border-[#0D0D0F] focus:outline-none"
-                    />
-                  </div>
-                  <div className="min-w-0">
-                    <label
-                      htmlFor="room-port"
-                      className="block text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase"
+                      Install
+                    </button>
+                  )}
+                </div>
+
+                {showGuide && !installedNote && (
+                  <div className="mt-2.5 border-t border-[#E5E6EA] pt-2.5">
+                    <p className="text-[12px] leading-relaxed text-[#6B7280]">
+                      {guideText}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setShowGuide(false)}
+                      className="mt-2 inline-flex text-[12px] font-medium text-[#0D0D0F] underline underline-offset-4"
                     >
-                      Port
-                    </label>
-                    <input
-                      id="room-port"
-                      type="text"
-                      inputMode="numeric"
-                      value={netConfig.peerPort}
-                      onChange={(e) =>
-                        setNetConfig({
-                          ...netConfig,
-                          peerPort: e.target.value.replace(/\D/g, ''),
-                        })
-                      }
-                      placeholder="443"
-                      className="mt-1 h-11 w-full min-w-0 max-w-full rounded-none border-0 border-b border-[#C8CBD2] bg-transparent px-0 py-2 font-mono text-sm tabular-nums text-[#0D0D0F] placeholder:text-[#9A9DA6] focus:border-[#0D0D0F] focus:outline-none"
-                    />
+                      Got it
+                    </button>
                   </div>
-                </div>
-
-                <div className="min-w-0">
-                  <label
-                    htmlFor="room-path"
-                    className="block text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase"
-                  >
-                    Server path
-                  </label>
-                  <input
-                    id="room-path"
-                    type="text"
-                    value={netConfig.peerPath}
-                    onChange={(e) =>
-                      setNetConfig({ ...netConfig, peerPath: e.target.value })
-                    }
-                    placeholder="/"
-                    className="mt-1 h-11 w-full min-w-0 max-w-full rounded-none border-0 border-b border-[#C8CBD2] bg-transparent px-0 py-2 text-sm text-[#0D0D0F] placeholder:text-[#9A9DA6] focus:border-[#0D0D0F] focus:outline-none"
-                  />
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3 pt-2">
-                  <button
-                    type="button"
-                    onClick={handleSaveNetwork}
-                    className="min-h-[44px] flex-1 basis-[140px] rounded-[6px] bg-[#0D0D0F] px-4 text-[13px] font-bold text-white transition-transform hover:bg-[#1E1E22] active:scale-[0.985]"
-                  >
-                    Save Network
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleResetNetwork}
-                    className="inline-flex min-h-[44px] flex-1 basis-[140px] items-center justify-center gap-1.5 rounded-[6px] border border-[#0D0D0F] bg-transparent px-3 text-[13px] font-semibold text-[#0D0D0F] transition-colors hover:bg-[#0D0D0F] hover:text-white"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">Reset to Default</span>
-                  </button>
-                </div>
-
-                {netSavedNote && (
-                  <p className="text-xs font-medium text-[#0D0D0F]">
-                    {netSavedNote}
-                  </p>
                 )}
               </div>
-            )}
-          </div>
+            </section>
+          )}
         </div>
       </div>
     </div>
