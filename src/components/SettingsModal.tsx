@@ -5,7 +5,6 @@ import {
   LocalSettings,
   MatchDurationOption,
 } from '../types';
-import { APP_VERSION } from '../config/version';
 import { ConnectionMode } from '../lib/network';
 import {
   loadNetworkConfig,
@@ -34,31 +33,12 @@ export function SettingsModal({
   settings,
   onUpdateSettings,
   onClose,
-  connectionMode = 'offline',
 }: SettingsModalProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [netConfig, setNetConfig] = useState<AdvancedNetworkConfig>(() =>
     loadNetworkConfig()
   );
   const [netSavedNote, setNetSavedNote] = useState<string | null>(null);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
-
-  const handleCheckUpdate = async () => {
-    setCheckingUpdate(true);
-    try {
-      if ('serviceWorker' in navigator) {
-        const registrations = await navigator.serviceWorker.getRegistrations();
-        await Promise.all(registrations.map((reg) => reg.unregister()));
-      }
-      if ('caches' in window) {
-        const keys = await window.caches.keys();
-        await Promise.all(keys.map((key) => window.caches.delete(key)));
-      }
-    } catch {
-      // Proceed to reload even if cache/SW cleanup is restricted
-    }
-    window.location.reload();
-  };
 
   const handleSaveNetwork = () => {
     saveNetworkConfig(netConfig);
@@ -305,43 +285,6 @@ export function SettingsModal({
 
           {/* Zero-Card Install App Row (auto-hides when installed) */}
           <InstallAppRow variant="settings" />
-
-          {/* Zero-Card App Version & Manual Update Row */}
-          <div className="flex min-w-0 items-center justify-between gap-4 py-5">
-            <div className="min-w-0">
-              <p className="text-[14px] font-semibold text-[#0D0D0F]">
-                App version: <span className="font-mono tabular-nums">v{APP_VERSION}</span>
-              </p>
-              <p className="mt-0.5 flex min-w-0 items-center gap-1.5 break-words text-[12px] text-[#5D6068]">
-                <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    connectionMode === 'relay'
-                      ? 'bg-[#0D0D0F]'
-                      : connectionMode === 'direct'
-                        ? 'bg-[#8B8E96]'
-                        : 'bg-[#C81E2B]'
-                  }`}
-                  aria-hidden="true"
-                />
-                <span className="min-w-0 break-words">
-                  v{APP_VERSION} ·{' '}
-                  {connectionMode === 'relay'
-                    ? 'Live Relay'
-                    : connectionMode === 'direct'
-                      ? 'Direct Mode (Add relay key for mobile data)'
-                      : 'Offline'}
-                </span>
-              </p>
-            </div>
-            <button
-              type="button"
-              disabled={checkingUpdate}
-              onClick={() => void handleCheckUpdate()}
-              className="min-h-[36px] shrink-0 text-[12px] font-semibold text-[#0D0D0F] underline underline-offset-4 transition-colors hover:text-[#C81E2B] disabled:opacity-50"
-            >
-              {checkingUpdate ? 'Updating...' : 'Check update'}
-            </button>
-          </div>
 
           {/* Collapsible Advanced Network */}
           <div className="py-5">

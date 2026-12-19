@@ -1,25 +1,31 @@
-import Peer, { DataConnection, PeerOptions } from 'peerjs';
 import {
-  AdvancedNetworkConfig,
   ClientToHostMessage,
   ConnectionQuality,
   HostToClientMessage,
+  MAX_PLAYERS,
 } from '../types';
-import { loadNetworkConfig } from './storage';
+import { decodeLanCode, encodeLanCode } from './lanCodec';
 
 // ---------------------------------------------------------------------------
-// Connection Mode & Public Types (preserved for compatibility)
+// Public Types & Shared Constants
 // ---------------------------------------------------------------------------
 
 export type ConnectionMode = 'relay' | 'direct' | 'offline';
 
 export interface HostPeerHandle {
   id: string;
-  conn?: DataConnection;
   send: (msg: HostToClientMessage) => void;
+  close?: () => void;
 }
 
 export const MAX_HIT_SNAPSHOT_BYTES = 18 * 1024;
+export const LAN_CONNECT_ERROR_MESSAGE =
+  "Couldn't connect on Wi-Fi — make sure all phones are on the exact same Wi-Fi and router allows device-to-device connections.";
+
+const LAN_CHANNEL_LABEL = 'frenemy-lan';
+const ICE_GATHER_TIMEOUT_MS = 1800;
+const LAN_CONNECT_TIMEOUT_MS = 8000;
+const HEARTBEAT_INTERVAL_MS = 3000;
 
 export function clampHitSnapshot(snapshotDataUrl?: string): string | undefined {
   if (!snapshotDataUrl) return undefined;
@@ -29,7 +35,7 @@ export function clampHitSnapshot(snapshotDataUrl?: string): string | undefined {
 }
 
 // ---------------------------------------------------------------------------
-// Room Code Normalization Helpers
+// Room Code Helpers (Preserved for lobby labels & existing imports)
 // ---------------------------------------------------------------------------
 
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -57,117 +63,125 @@ export function sanitizeRoomCode(input: string): string {
     .slice(0, 4);
 }
 
-export function toHostPeerId(roomCode: string): string {
-  return `frenemy-game-${roomCode.replace(/[^a-z0-9]/gi, '').toLowerCase()}`;
-}
-
-export function toRelayChannelName(roomCode: string): string {
-  return `frenemy:${roomCode.replace(/[^a-z0-9]/gi, '').toLowerCase()}`;
-}
-
 // ---------------------------------------------------------------------------
-// Connection Mode Helpers (Pure PeerJS Direct Mode)
+// Connection Mode Helpers (Pure Local LAN)
 // ---------------------------------------------------------------------------
 
 const modeListeners = new Set<(mode: ConnectionMode) => void>();
 
-function resolveDirectMode(): ConnectionMode {
-  return typeof navigator !== 'undefined' && navigator.onLine === false
-    ? 'offline'
-    : 'direct';
-}
-
-let currentMode: ConnectionMode = resolveDirectMode();
-
-function notifyMode(mode: ConnectionMode): void {
-  currentMode = mode;
-  modeListeners.forEach((listener) => listener(mode));
-}
-
 export function getConnectionMode(): ConnectionMode {
-  return resolveDirectMode();
+  return 'direct';
 }
 
 export function subscribeConnectionMode(
   listener: (mode: ConnectionMode) => void
 ): () => void {
   modeListeners.add(listener);
-  currentMode = resolveDirectMode();
-  listener(currentMode);
+  listener('direct');
   return () => {
     modeListeners.delete(listener);
   };
 }
 
 export async function prewarmNetwork(_playerId: string): Promise<ConnectionMode> {
-  const mode = resolveDirectMode();
-  notifyMode(mode);
-  return mode;
+  return 'direct';
 }
 
 // ---------------------------------------------------------------------------
-// PeerJS ICE Configuration (Standard Google STUN Only)
+// Chrome Android Real Local IP Unlock & Non-Trickle ICE Gathering
 // ---------------------------------------------------------------------------
 
-const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-];
+/**
+ * Prompts camera permission briefly (and immediately releases the stream)
+ * when not yet granted, so Chrome Android exposes real 192.168.x.x LAN host
+ * candidates instead of `.local` mDNS names that some Wi-Fi routers drop.
+ */
+export async function unlockLocalIpForLan(): Promise<void> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    return;
+  }
 
-export async function fetchIceServers(): Promise<RTCIceServer[]> {
-  return [...DEFAULT_ICE_SERVERS];
+  try {
+    if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+      const status = await navigator.permissions.query({
+        name: 'camera' as PermissionName,
+      });
+      if (status.state === 'granted') {
+        return;
+      }
+      if (status.state === 'denied') {
+        return;
+      }
+    }
+  } catch {
+    // Permissions API not supported for 'camera' on some browsers; fall through
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment' },
+      audio: false,
+    });
+    stream.getTracks().forEach((track) => {
+      try {
+        track.stop();
+      } catch {
+        // Ignore
+      }
+    });
+  } catch {
+    // Continue gracefully even if user declined camera permission
+  }
 }
 
-export function buildPeerOptions(
-  overrideConfig?: AdvancedNetworkConfig,
-  _unusedIceServers?: RTCIceServer[]
-): PeerOptions {
-  const cfg = overrideConfig ?? loadNetworkConfig();
-  const iceServers: RTCIceServer[] = [...DEFAULT_ICE_SERVERS];
+function createLanPeerConnection(): RTCPeerConnection {
+  // Strictly zero STUN/TURN servers — pure local Wi-Fi host candidates only
+  return new RTCPeerConnection({ iceServers: [] });
+}
 
-  if (cfg.relayUrl.trim().length > 0) {
-    const parsedUrls = cfg.relayUrl
-      .trim()
-      .split(',')
-      .map((u) => u.trim())
-      .filter((u) => u.length > 0);
-    if (parsedUrls.length > 0) {
-      const turnServer: RTCIceServer = {
-        urls: parsedUrls.length === 1 ? parsedUrls[0] : parsedUrls,
-      };
-      if (cfg.relayUsername.trim().length > 0) {
-        turnServer.username = cfg.relayUsername.trim();
-      }
-      if (cfg.relayPassword.length > 0) {
-        turnServer.credential = cfg.relayPassword;
-      }
-      iceServers.push(turnServer);
-    }
+function waitForIceGatheringComplete(
+  pc: RTCPeerConnection,
+  timeoutMs = ICE_GATHER_TIMEOUT_MS
+): Promise<void> {
+  if (pc.iceGatheringState === 'complete') {
+    return Promise.resolve();
   }
 
-  const options: PeerOptions = {
-    debug: 0,
-    config: {
-      iceServers,
-      iceTransportPolicy: 'all',
-    },
-  };
+  return new Promise<void>((resolve) => {
+    let settled = false;
 
-  if (cfg.peerHost.trim().length > 0) {
-    options.host = cfg.peerHost.trim();
-    options.secure = cfg.peerSecure;
-    const parsedPort = Number(cfg.peerPort);
-    if (Number.isFinite(parsedPort) && parsedPort > 0) {
-      options.port = parsedPort;
-    }
-    if (cfg.peerPath.trim().length > 0) {
-      options.path = cfg.peerPath.trim().startsWith('/')
-        ? cfg.peerPath.trim()
-        : `/${cfg.peerPath.trim()}`;
-    }
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      pc.removeEventListener('icegatheringstatechange', onStateChange);
+      pc.removeEventListener('icecandidate', onCandidate);
+      resolve();
+    };
+
+    const onStateChange = () => {
+      if (pc.iceGatheringState === 'complete') {
+        finish();
+      }
+    };
+
+    const onCandidate = (event: RTCPeerConnectionIceEvent) => {
+      if (event.candidate === null) {
+        finish();
+      }
+    };
+
+    const timer = window.setTimeout(finish, timeoutMs);
+    pc.addEventListener('icegatheringstatechange', onStateChange);
+    pc.addEventListener('icecandidate', onCandidate);
+  });
+}
+
+function generatePairId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `lan-${crypto.randomUUID().slice(0, 8)}`;
   }
-
-  return options;
+  return `lan-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -223,25 +237,17 @@ export class WakeLockGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Shared Timing Constants
+// Host Session Manager (Star Topology LAN Host — Up to 8 Friends)
 // ---------------------------------------------------------------------------
 
-const CLIENT_PEER_OPEN_TIMEOUT_MS = 12000;
-const CLIENT_CONN_OPEN_TIMEOUT_MS = 15000;
-const CLIENT_JOIN_RESEND_MS = 1500;
-const CLIENT_JOIN_ACCEPT_TIMEOUT_MS = 8000;
-const HOST_OPEN_TIMEOUT_MS = 12000;
-const HEARTBEAT_INTERVAL_MS = 3500;
-
-function getPeerConnection(conn: DataConnection): RTCPeerConnection | null {
-  const pc = (conn as unknown as { peerConnection?: RTCPeerConnection | null })
-    .peerConnection;
-  return pc && typeof pc.addEventListener === 'function' ? pc : null;
+interface HostLanEntry {
+  pairId: string;
+  pc: RTCPeerConnection;
+  dc: RTCDataChannel;
+  handle: HostPeerHandle;
+  connectTimer: number | null;
+  paired: boolean;
 }
-
-// ---------------------------------------------------------------------------
-// Host Session Manager (Pure PeerJS, Authoritative State)
-// ---------------------------------------------------------------------------
 
 export interface HostCallbacks {
   onReady: (roomCode: string, mode: ConnectionMode) => void;
@@ -252,18 +258,18 @@ export interface HostCallbacks {
     handle: HostPeerHandle
   ) => void;
   onConnectionClosed: (playerId: string | null, handleId: string) => void;
+  onPeerPaired?: (pairId: string) => void;
+  onPairFailed?: (pairId: string, friendlyMessage: string) => void;
 }
 
 export class AimHostSession {
   private roomCode: string;
   private callbacks: HostCallbacks;
   private destroyed = false;
-  private hasOpenedOnce = false;
-  private openTimeoutTimer: number | null = null;
-  private peer: Peer | null = null;
-  private connections = new Map<string, DataConnection>();
-  private connToPlayer = new Map<string, string>();
-  private playerToHandle = new Map<string, HostPeerHandle>();
+
+  private peers = new Map<string, HostLanEntry>(); // pairId -> { pc, dc }
+  private pairToPlayer = new Map<string, string>(); // pairId -> playerId
+  private playerToPair = new Map<string, string>(); // playerId -> pairId
 
   constructor(
     roomCode: string,
@@ -277,188 +283,252 @@ export class AimHostSession {
 
   start(): void {
     if (this.destroyed) return;
-    window.addEventListener('online', this.handleOnlineOrVisible);
-    document.addEventListener('visibilitychange', this.handleOnlineOrVisible);
-    this.initHostPeer();
+    // Instant local LAN room — zero server lookup, zero timeout
+    this.callbacks.onReady(this.roomCode, 'direct');
   }
 
-  private initHostPeer(): void {
-    if (this.destroyed) return;
-    const peerId = toHostPeerId(this.roomCode);
-
-    try {
-      this.peer = new Peer(peerId, buildPeerOptions());
-    } catch {
-      this.callbacks.onError(
-        'Could not open the room right now. Please try again.',
-        true,
-        'signaling-fail'
-      );
-      return;
+  getActivePeerCount(): number {
+    let count = 0;
+    for (const entry of this.peers.values()) {
+      if (entry.dc.readyState === 'open') count += 1;
     }
-
-    this.clearOpenTimeout();
-    this.openTimeoutTimer = window.setTimeout(() => {
-      if (this.destroyed || this.hasOpenedOnce) return;
-      this.callbacks.onError(
-        'Could not reach the room server. Check your internet and try again.',
-        true,
-        'signaling-fail'
-      );
-    }, HOST_OPEN_TIMEOUT_MS);
-
-    this.peer.on('open', () => {
-      if (this.destroyed) return;
-      this.clearOpenTimeout();
-      if (!this.hasOpenedOnce) {
-        this.hasOpenedOnce = true;
-        const mode = resolveDirectMode();
-        notifyMode(mode);
-        this.callbacks.onReady(this.roomCode, mode);
-      }
-    });
-
-    this.peer.on('connection', (conn) => {
-      if (this.destroyed) {
-        conn.close();
-        return;
-      }
-      this.attachConnection(conn);
-    });
-
-    this.peer.on('disconnected', () => {
-      if (this.destroyed || !this.peer || this.peer.destroyed) return;
-      try {
-        this.peer.reconnect();
-      } catch {
-        // Ignore transient wakeup errors
-      }
-    });
-
-    this.peer.on('error', (err: { type?: string }) => {
-      if (this.destroyed) return;
-      if (err.type === 'unavailable-id') {
-        this.clearOpenTimeout();
-        this.callbacks.onError(
-          'That room code is already in use. Creating a fresh one...',
-          true,
-          'unavailable-id'
-        );
-        return;
-      }
-
-      if (
-        err.type === 'network' ||
-        err.type === 'server-error' ||
-        err.type === 'socket-error' ||
-        err.type === 'socket-closed'
-      ) {
-        if (!this.hasOpenedOnce) {
-          this.clearOpenTimeout();
-          this.callbacks.onError(
-            'Could not reach the room server. Check your internet and try again.',
-            true,
-            'signaling-fail'
-          );
-        } else if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
-          try {
-            this.peer.reconnect();
-          } catch {
-            // Ignore
-          }
-        }
-        return;
-      }
-
-      this.clearOpenTimeout();
-      this.callbacks.onError(
-        'Could not open the room. Try switching Wi-Fi or mobile hotspot.',
-        true,
-        err.type || 'signaling-fail'
-      );
-    });
+    return count;
   }
 
-  private handleOnlineOrVisible = (): void => {
-    if (this.destroyed) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      return;
+  async createLanOffer(): Promise<{ pairId: string; code: string }> {
+    if (this.destroyed) {
+      throw new Error('Room closed');
     }
-    notifyMode(resolveDirectMode());
-    if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
-      try {
-        this.peer.reconnect();
-      } catch {
-        // Ignore
-      }
-    }
-  };
 
-  private attachConnection(conn: DataConnection): void {
-    this.connections.set(conn.connectionId, conn);
+    if (this.playerToPair.size >= MAX_PLAYERS - 1) {
+      throw new Error(`Room is full (max ${MAX_PLAYERS} players).`);
+    }
+
+    // Unlock real 192.168.x.x local IP candidates on Android Chrome
+    await unlockLocalIpForLan();
+    if (this.destroyed) {
+      throw new Error('Room closed');
+    }
+
+    const pairId = generatePairId();
+    const pc = createLanPeerConnection();
+    const dc = pc.createDataChannel(LAN_CHANNEL_LABEL, { ordered: true });
 
     const handle: HostPeerHandle = {
-      id: conn.connectionId,
-      conn,
-      send: (reply) => {
-        try {
-          if (conn.open) {
-            conn.send(reply);
-          }
-        } catch {
-          // Ignore closed channel write errors
-        }
-      },
+      id: pairId,
+      send: (msg) => this.sendViaEntry(entry, msg),
+      close: () => this.closeEntry(pairId, true),
     };
 
-    conn.on('data', (raw) => {
+    const entry: HostLanEntry = {
+      pairId,
+      pc,
+      dc,
+      handle,
+      connectTimer: null,
+      paired: false,
+    };
+
+    this.peers.set(pairId, entry);
+    this.attachHostListeners(entry);
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitForIceGatheringComplete(pc, ICE_GATHER_TIMEOUT_MS);
+
+    if (this.destroyed || !this.peers.has(pairId)) {
+      throw new Error('Pairing cancelled');
+    }
+
+    const localSdp = pc.localDescription?.sdp;
+    if (!localSdp) {
+      this.closeEntry(pairId, false);
+      throw new Error('Could not generate Wi-Fi pairing code.');
+    }
+
+    const code = await encodeLanCode('offer', localSdp);
+    return { pairId, code };
+  }
+
+  async acceptLanAnswer(
+    pairId: string,
+    answerCode: string
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    const entry = this.peers.get(pairId);
+    if (!entry || this.destroyed) {
+      return {
+        ok: false,
+        error: 'Pairing code expired. Tap Add Friend (Wi-Fi) to make a new QR.',
+      };
+    }
+
+    const decoded = await decodeLanCode(answerCode);
+    if (!decoded || decoded.type !== 'answer') {
+      return {
+        ok: false,
+        error: "That doesn't look like a valid Friend reply QR (FA1:).",
+      };
+    }
+
+    try {
+      await entry.pc.setRemoteDescription({
+        type: 'answer',
+        sdp: decoded.sdp,
+      });
+    } catch {
+      return {
+        ok: false,
+        error: LAN_CONNECT_ERROR_MESSAGE,
+      };
+    }
+
+    // Start 8s Wi-Fi connection watchdog after Answer is applied
+    this.clearEntryTimer(entry);
+    entry.connectTimer = window.setTimeout(() => {
+      entry.connectTimer = null;
       if (this.destroyed) return;
-      const msg = raw as ClientToHostMessage;
+      if (entry.dc.readyState !== 'open' && entry.pc.connectionState !== 'connected') {
+        this.callbacks.onPairFailed?.(pairId, LAN_CONNECT_ERROR_MESSAGE);
+        this.closeEntry(pairId, false);
+      }
+    }, LAN_CONNECT_TIMEOUT_MS);
+
+    return { ok: true };
+  }
+
+  cancelPendingOffer(pairId?: string): void {
+    if (pairId) {
+      const entry = this.peers.get(pairId);
+      if (entry && !entry.paired) {
+        this.closeEntry(pairId, false);
+      }
+      return;
+    }
+
+    for (const [id, entry] of this.peers.entries()) {
+      if (!entry.paired) {
+        this.closeEntry(id, false);
+      }
+    }
+  }
+
+  private attachHostListeners(entry: HostLanEntry): void {
+    const { pairId, pc, dc, handle } = entry;
+
+    dc.onopen = () => {
+      if (this.destroyed) return;
+      this.clearEntryTimer(entry);
+      entry.paired = true;
+      this.callbacks.onPeerPaired?.(pairId);
+    };
+
+    dc.onmessage = (event) => {
+      if (this.destroyed) return;
+      let msg: ClientToHostMessage;
+      try {
+        msg = JSON.parse(String(event.data)) as ClientToHostMessage;
+      } catch {
+        return;
+      }
       if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
 
       if (msg.type === 'PING') {
-        handle.send({
+        this.sendViaEntry(entry, {
           type: 'PONG',
           sentAt: msg.sentAt,
           serverTime: Date.now(),
         });
       }
 
-      const knownPlayerId = this.connToPlayer.get(conn.connectionId) ?? null;
+      const knownPlayerId = this.pairToPlayer.get(pairId) ?? null;
       this.callbacks.onMessage(knownPlayerId, msg, handle);
-    });
-
-    const handleClose = () => {
-      const pid = this.connToPlayer.get(conn.connectionId) ?? null;
-      this.connections.delete(conn.connectionId);
-      this.connToPlayer.delete(conn.connectionId);
-      if (pid && this.playerToHandle.get(pid)?.id === conn.connectionId) {
-        this.playerToHandle.delete(pid);
-      }
-      if (!this.destroyed) {
-        this.callbacks.onConnectionClosed(pid, conn.connectionId);
-      }
     };
 
-    conn.on('close', handleClose);
-    conn.on('error', handleClose);
+    const handleDisconnect = () => {
+      this.closeEntry(pairId, true);
+    };
+
+    dc.onclose = handleDisconnect;
+    dc.onerror = handleDisconnect;
+
+    pc.onconnectionstatechange = () => {
+      if (this.destroyed) return;
+      const state = pc.connectionState;
+      if (state === 'connected') {
+        this.clearEntryTimer(entry);
+        return;
+      }
+      if (state === 'failed') {
+        this.clearEntryTimer(entry);
+        if (!entry.paired) {
+          this.callbacks.onPairFailed?.(pairId, LAN_CONNECT_ERROR_MESSAGE);
+        }
+        this.closeEntry(pairId, entry.paired);
+        return;
+      }
+      if (state === 'closed') {
+        this.closeEntry(pairId, entry.paired);
+      }
+    };
+  }
+
+  private clearEntryTimer(entry: HostLanEntry): void {
+    if (entry.connectTimer !== null) {
+      window.clearTimeout(entry.connectTimer);
+      entry.connectTimer = null;
+    }
+  }
+
+  private closeEntry(pairId: string, notifyApp: boolean): void {
+    const entry = this.peers.get(pairId);
+    if (!entry) return;
+    this.peers.delete(pairId);
+    this.clearEntryTimer(entry);
+
+    const pid = this.pairToPlayer.get(pairId) ?? null;
+    this.pairToPlayer.delete(pairId);
+    if (pid && this.playerToPair.get(pid) === pairId) {
+      this.playerToPair.delete(pid);
+    }
+
+    try {
+      entry.dc.onopen = null;
+      entry.dc.onmessage = null;
+      entry.dc.onclose = null;
+      entry.dc.onerror = null;
+      entry.dc.close();
+    } catch {
+      // Ignore
+    }
+    try {
+      entry.pc.onconnectionstatechange = null;
+      entry.pc.close();
+    } catch {
+      // Ignore
+    }
+
+    if (notifyApp && !this.destroyed) {
+      this.callbacks.onConnectionClosed(pid, pairId);
+    }
+  }
+
+  private sendViaEntry(entry: HostLanEntry, message: HostToClientMessage): void {
+    try {
+      if (entry.dc.readyState === 'open') {
+        entry.dc.send(JSON.stringify(message));
+      }
+    } catch {
+      // Ignore closed channel write errors
+    }
   }
 
   bindPlayer(playerId: string, handle: HostPeerHandle): void {
-    const prev = this.playerToHandle.get(playerId);
-    if (prev && prev.id !== handle.id && prev.conn) {
-      this.connToPlayer.delete(prev.id);
-      this.connections.delete(prev.id);
-      try {
-        prev.conn.close();
-      } catch {
-        // Ignore
-      }
+    const prevPairId = this.playerToPair.get(playerId);
+    if (prevPairId && prevPairId !== handle.id) {
+      this.closeEntry(prevPairId, false);
     }
-    if (handle.conn) {
-      this.connToPlayer.set(handle.id, playerId);
-    }
-    this.playerToHandle.set(playerId, handle);
+    this.pairToPlayer.set(handle.id, playerId);
+    this.playerToPair.set(playerId, handle.id);
   }
 
   sendToConn(handle: HostPeerHandle, message: HostToClientMessage): void {
@@ -466,21 +536,30 @@ export class AimHostSession {
   }
 
   sendToPlayer(playerId: string, message: HostToClientMessage): void {
-    const handle = this.playerToHandle.get(playerId);
-    if (handle) handle.send(message);
+    const pairId = this.playerToPair.get(playerId);
+    if (!pairId) return;
+    const entry = this.peers.get(pairId);
+    if (entry) this.sendViaEntry(entry, message);
   }
 
   broadcast(message: HostToClientMessage, excludePlayerId?: string): void {
-    for (const [playerId, handle] of this.playerToHandle.entries()) {
-      if (excludePlayerId && playerId === excludePlayerId) continue;
-      handle.send(message);
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(message);
+    } catch {
+      return;
     }
-  }
 
-  private clearOpenTimeout(): void {
-    if (this.openTimeoutTimer !== null) {
-      window.clearTimeout(this.openTimeoutTimer);
-      this.openTimeoutTimer = null;
+    for (const [playerId, pairId] of this.playerToPair.entries()) {
+      if (excludePlayerId && playerId === excludePlayerId) continue;
+      const entry = this.peers.get(pairId);
+      if (entry && entry.dc.readyState === 'open') {
+        try {
+          entry.dc.send(serialized);
+        } catch {
+          // Ignore individual channel errors so other friends stay unaffected
+        }
+      }
     }
   }
 
@@ -493,34 +572,19 @@ export class AimHostSession {
       });
     }
     this.destroyed = true;
-    window.removeEventListener('online', this.handleOnlineOrVisible);
-    document.removeEventListener('visibilitychange', this.handleOnlineOrVisible);
-    this.clearOpenTimeout();
 
-    for (const conn of this.connections.values()) {
-      try {
-        conn.close();
-      } catch {
-        // Ignore
-      }
+    const allIds = Array.from(this.peers.keys());
+    for (const id of allIds) {
+      this.closeEntry(id, false);
     }
-    this.connections.clear();
-    this.connToPlayer.clear();
-    this.playerToHandle.clear();
-
-    if (this.peer) {
-      try {
-        this.peer.destroy();
-      } catch {
-        // Ignore
-      }
-      this.peer = null;
-    }
+    this.peers.clear();
+    this.pairToPlayer.clear();
+    this.playerToPair.clear();
   }
 }
 
 // ---------------------------------------------------------------------------
-// Client Session Manager (3-Step Sequential PeerJS Flow with Exact Stage Refs)
+// Friend Client Session Manager (Native LAN Answer + Auto-Join)
 // ---------------------------------------------------------------------------
 
 export interface ClientCallbacks {
@@ -532,183 +596,140 @@ export interface ClientCallbacks {
 }
 
 export class AimClientSession {
-  private roomCode: string;
-  private playerId: string;
   private callbacks: ClientCallbacks;
+  private playerId: string;
   private destroyed = false;
   private hasJoinedOnce = false;
-  private joinResolved = false;
   private failedOnce = false;
-  private lastJoinPayload: ClientToHostMessage | null = null;
 
-  private peer: Peer | null = null;
-  private conn: DataConnection | null = null;
-  private iceStateHandler: (() => void) | null = null;
-  private monitoredPc: RTCPeerConnection | null = null;
-
-  private peerOpenTimer: number | null = null;
-  private connOpenTimer: number | null = null;
-  private joinResendTimer: number | null = null;
-  private joinAcceptTimer: number | null = null;
+  private pc: RTCPeerConnection | null = null;
+  private dc: RTCDataChannel | null = null;
+  private connectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
-  private iceAttachTimer: number | null = null;
   private lastPongAt = 0;
   private awaitingPong = false;
 
-  constructor(roomCode: string, playerId: string, callbacks: ClientCallbacks) {
-    this.roomCode = sanitizeRoomCode(roomCode);
+  constructor(_roomCode: string, playerId: string, callbacks: ClientCallbacks) {
     this.playerId = playerId;
     this.callbacks = callbacks;
   }
 
   start(): void {
-    if (this.destroyed) return;
-    window.addEventListener('online', this.handleOnlineOrVisible);
-    document.addEventListener('visibilitychange', this.handleOnlineOrVisible);
-    this.beginConnectFlow(false);
+    // Explicit pairing starts via acceptLanOfferAndCreateAnswer()
   }
 
-  // Step 1: Create Client Peer and wait for peer.on('open') (12s timeout)
-  private beginConnectFlow(isRejoin: boolean): void {
-    if (this.destroyed) return;
-    this.cleanupConnectionOnly();
-    this.cleanupPeerOnly();
-    this.joinResolved = false;
+  async acceptLanOfferAndCreateAnswer(
+    offerCode: string
+  ): Promise<{ ok: true; answerCode: string } | { ok: false; error: string }> {
+    if (this.destroyed) {
+      return { ok: false, error: 'Session closed.' };
+    }
+
+    const decoded = await decodeLanCode(offerCode);
+    if (!decoded || decoded.type !== 'offer') {
+      return {
+        ok: false,
+        error: "That doesn't look like a valid Host room QR (FL1:).",
+      };
+    }
+
+    this.cleanupConnection();
     this.failedOnce = false;
 
-    this.callbacks.onStatus(isRejoin ? 'Reconnecting...' : 'Joining room...');
-
-    try {
-      this.peer = new Peer(buildPeerOptions());
-    } catch {
-      this.fail('Could not reach the room server. Check your internet and try again.', 'signaling-fail');
-      return;
+    // Ensure camera permission is unlocked for real LAN IP candidates (usually already granted by QR scanner)
+    await unlockLocalIpForLan();
+    if (this.destroyed) {
+      return { ok: false, error: 'Session closed.' };
     }
 
-    this.peerOpenTimer = window.setTimeout(() => {
-      if (this.destroyed || this.failedOnce) return;
-      if (!this.peer || !this.peer.open) {
-        this.fail(
-          'Could not reach the room server. Check your internet and try again.',
-          'signaling-fail'
-        );
-      }
-    }, CLIENT_PEER_OPEN_TIMEOUT_MS);
+    const pc = createLanPeerConnection();
+    this.pc = pc;
 
-    this.peer.on('open', () => {
-      if (this.destroyed || this.failedOnce) return;
-      this.clearTimer('peerOpen');
-      // Step 2: Connect to Host ONLY after client PeerJS open has fired
-      this.connectToHost(isRejoin);
-    });
+    pc.ondatachannel = (event) => {
+      if (this.destroyed || this.pc !== pc) return;
+      this.attachDataChannel(event.channel);
+    };
 
-    this.peer.on('disconnected', () => {
-      if (this.destroyed || !this.peer || this.peer.destroyed) return;
-      try {
-        this.peer.reconnect();
-      } catch {
-        // Ignore
-      }
-    });
+    const startConnectWatchdog = () => {
+      if (this.connectTimer !== null || this.hasJoinedOnce || this.failedOnce) return;
+      this.connectTimer = window.setTimeout(() => {
+        this.connectTimer = null;
+        if (this.destroyed || this.failedOnce) return;
+        if (!this.dc || this.dc.readyState !== 'open') {
+          this.fail(LAN_CONNECT_ERROR_MESSAGE, 'lan-timeout');
+        }
+      }, LAN_CONNECT_TIMEOUT_MS);
+    };
 
-    this.peer.on('error', (err: { type?: string }) => {
-      if (this.destroyed || this.failedOnce) return;
-      if (err.type === 'peer-unavailable') {
-        this.fail(
-          'Room not found — check the code, make sure the host lobby is open, and both phones are on the same version.',
-          'room-not-found'
-        );
-        return;
+    pc.oniceconnectionstatechange = () => {
+      if (this.destroyed || this.pc !== pc || this.failedOnce) return;
+      const state = pc.iceConnectionState;
+      if (state === 'checking') {
+        startConnectWatchdog();
+      } else if (state === 'failed') {
+        this.fail(LAN_CONNECT_ERROR_MESSAGE, 'lan-failed');
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (this.destroyed || this.pc !== pc || this.failedOnce) return;
+      const state = pc.connectionState;
+      if (state === 'connecting') {
+        startConnectWatchdog();
+      } else if (state === 'connected') {
+        this.clearConnectTimer();
+      } else if (state === 'failed') {
+        this.fail(LAN_CONNECT_ERROR_MESSAGE, 'lan-failed');
+      } else if (state === 'closed' && this.hasJoinedOnce) {
+        this.callbacks.onQuality('reconnecting');
+      }
+    };
+
+    try {
+      await pc.setRemoteDescription({
+        type: 'offer',
+        sdp: decoded.sdp,
+      });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await waitForIceGatheringComplete(pc, ICE_GATHER_TIMEOUT_MS);
+
+      const localSdp = pc.localDescription?.sdp;
+      if (!localSdp) {
+        this.cleanupConnection();
+        return { ok: false, error: 'Could not generate reply QR code.' };
       }
 
-      if (!this.peer || !this.peer.open) {
-        this.fail(
-          'Could not reach the room server. Check your internet and try again.',
-          'signaling-fail'
-        );
-        return;
-      }
-
-      if (err.type === 'network' || err.type === 'server-error') {
-        this.fail(
-          'Could not reach the room server. Check your internet and try again.',
-          'signaling-fail'
-        );
-      }
-    });
+      const answerCode = await encodeLanCode('answer', localSdp);
+      return { ok: true, answerCode };
+    } catch {
+      this.cleanupConnection();
+      return { ok: false, error: LAN_CONNECT_ERROR_MESSAGE };
+    }
   }
 
-  // Step 2: Connect to Host and wait for conn.on('open') (15s timeout)
-  private connectToHost(isRejoin: boolean): void {
-    if (this.destroyed || this.failedOnce || !this.peer || !this.peer.open) return;
+  private attachDataChannel(dc: RTCDataChannel): void {
+    this.dc = dc;
 
-    this.cleanupConnectionOnly();
-    const hostId = toHostPeerId(this.roomCode);
+    dc.onopen = () => {
+      if (this.destroyed || this.dc !== dc) return;
+      this.clearConnectTimer();
+      this.lastPongAt = Date.now();
+      this.awaitingPong = false;
+      this.callbacks.onQuality('good');
+      this.startHeartbeat();
+      this.callbacks.onConnected(this.hasJoinedOnce);
+      this.hasJoinedOnce = true;
+    };
 
-    let conn: DataConnection;
-    try {
-      conn = this.peer.connect(hostId, {
-        reliable: true,
-        serialization: 'json',
-      });
-    } catch {
-      this.fail(
-        'Router or network blocked the phone-to-phone link. Try using a phone hotspot.',
-        'wifi-blocked'
-      );
-      return;
-    }
-
-    this.conn = conn;
-    this.attachIceWatcher(conn);
-
-    this.connOpenTimer = window.setTimeout(() => {
-      if (this.destroyed || this.failedOnce || this.conn !== conn || conn.open) return;
-      this.fail(
-        'Router or network blocked the phone-to-phone link. Try connecting both phones to the same mobile hotspot.',
-        'wifi-blocked'
-      );
-    }, CLIENT_CONN_OPEN_TIMEOUT_MS);
-
-    conn.on('open', () => {
-      if (this.destroyed || this.failedOnce || this.conn !== conn) return;
-      this.clearTimer('connOpen');
-      this.clearIceWatcher();
-
-      // Step 3: Immediately send JOIN (or REJOIN), resend once after 1.5s, 8s timeout
-      this.joinResolved = false;
-      this.callbacks.onConnected(isRejoin || this.hasJoinedOnce);
-
-      this.clearTimer('joinResend');
-      this.joinResendTimer = window.setTimeout(() => {
-        this.joinResendTimer = null;
-        if (
-          this.destroyed ||
-          this.failedOnce ||
-          this.joinResolved ||
-          this.conn !== conn ||
-          !conn.open ||
-          !this.lastJoinPayload
-        ) {
-          return;
-        }
-        this.send(this.lastJoinPayload);
-      }, CLIENT_JOIN_RESEND_MS);
-
-      this.clearTimer('joinAccept');
-      this.joinAcceptTimer = window.setTimeout(() => {
-        this.joinAcceptTimer = null;
-        if (this.destroyed || this.failedOnce || this.joinResolved) return;
-        this.fail(
-          "Connected to the host, but no reply came back. Ask your friend to keep frenemy open on screen.",
-          'host-no-reply'
-        );
-      }, CLIENT_JOIN_ACCEPT_TIMEOUT_MS);
-    });
-
-    conn.on('data', (raw) => {
-      if (this.destroyed || this.conn !== conn) return;
-      const msg = raw as HostToClientMessage;
+    dc.onmessage = (event) => {
+      if (this.destroyed || this.dc !== dc) return;
+      let msg: HostToClientMessage;
+      try {
+        msg = JSON.parse(String(event.data)) as HostToClientMessage;
+      } catch {
+        return;
+      }
       if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
 
       if (msg.type === 'PONG') {
@@ -719,133 +740,33 @@ export class AimClientSession {
         return;
       }
 
-      if (msg.type === 'JOIN_ACCEPTED' || msg.type === 'JOIN_REJECTED') {
-        this.joinResolved = true;
-        this.clearTimer('joinResend');
-        this.clearTimer('joinAccept');
-
-        if (msg.type === 'JOIN_ACCEPTED') {
-          this.hasJoinedOnce = true;
-          this.lastPongAt = Date.now();
-          this.awaitingPong = false;
-          this.callbacks.onQuality('good');
-          this.startHeartbeat();
-        }
-      }
-
       this.callbacks.onMessage(msg);
-    });
+    };
 
-    conn.on('close', () => {
-      if (this.destroyed || this.conn !== conn) return;
+    dc.onclose = () => {
+      if (this.destroyed || this.dc !== dc) return;
       this.stopHeartbeat();
-      this.clearTimer('joinResend');
-      this.clearTimer('joinAccept');
-      this.clearTimer('connOpen');
-      this.clearIceWatcher();
-      this.conn = null;
-
+      this.clearConnectTimer();
       if (this.hasJoinedOnce) {
         this.callbacks.onQuality('reconnecting');
-        this.callbacks.onStatus('Reconnecting...');
       } else if (!this.failedOnce) {
-        this.fail(
-          'Router or network blocked the phone-to-phone link. Try using a mobile hotspot.',
-          'wifi-blocked'
-        );
+        this.fail(LAN_CONNECT_ERROR_MESSAGE, 'lan-closed');
       }
-    });
+    };
 
-    conn.on('error', () => {
-      if (this.destroyed || this.conn !== conn) return;
-      if (!conn.open && !this.failedOnce) {
-        this.fail(
-          'Router or network blocked the phone-to-phone link. Try using a mobile hotspot.',
-          'wifi-blocked'
-        );
+    dc.onerror = () => {
+      if (this.destroyed || this.dc !== dc) return;
+      if (!this.hasJoinedOnce && !this.failedOnce) {
+        this.fail(LAN_CONNECT_ERROR_MESSAGE, 'lan-failed');
       }
-    });
+    };
   }
-
-  private attachIceWatcher(conn: DataConnection, attempt = 0): void {
-    if (this.destroyed || this.conn !== conn || conn.open) return;
-    const pc = getPeerConnection(conn);
-    if (pc) {
-      this.monitoredPc = pc;
-      const handler = () => {
-        if (this.destroyed || this.conn !== conn || this.failedOnce || conn.open) return;
-        if (pc.iceConnectionState === 'failed') {
-          this.fail(
-            'Router or network blocked the phone-to-phone link. Try connecting both phones to the same mobile hotspot.',
-            'wifi-blocked'
-          );
-        }
-      };
-      this.iceStateHandler = handler;
-      pc.addEventListener('iceconnectionstatechange', handler);
-      handler();
-      return;
-    }
-
-    if (attempt < 10) {
-      this.iceAttachTimer = window.setTimeout(() => {
-        this.iceAttachTimer = null;
-        this.attachIceWatcher(conn, attempt + 1);
-      }, 250);
-    }
-  }
-
-  private clearIceWatcher(): void {
-    if (this.iceAttachTimer !== null) {
-      window.clearTimeout(this.iceAttachTimer);
-      this.iceAttachTimer = null;
-    }
-    if (this.monitoredPc && this.iceStateHandler) {
-      this.monitoredPc.removeEventListener(
-        'iceconnectionstatechange',
-        this.iceStateHandler
-      );
-    }
-    this.monitoredPc = null;
-    this.iceStateHandler = null;
-  }
-
-  private handleOnlineOrVisible = (): void => {
-    if (this.destroyed) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      return;
-    }
-    notifyMode(resolveDirectMode());
-
-    if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
-      try {
-        this.peer.reconnect();
-      } catch {
-        // Ignore
-      }
-    }
-
-    if (!this.hasJoinedOnce) return;
-
-    if (this.conn && this.conn.open) {
-      this.send({ type: 'PING', playerId: this.playerId, sentAt: Date.now() });
-      return;
-    }
-
-    if (this.peer && !this.peer.destroyed && this.peer.open) {
-      this.callbacks.onQuality('reconnecting');
-      this.callbacks.onStatus('Reconnecting...');
-      this.connectToHost(true);
-    } else {
-      this.beginConnectFlow(true);
-    }
-  };
 
   private fail(message: string, refCode: string): void {
     if (this.destroyed || this.failedOnce) return;
     this.failedOnce = true;
-    this.clearAllTimers();
-    this.clearIceWatcher();
+    this.clearConnectTimer();
+    this.stopHeartbeat();
     this.callbacks.onFailed(message, refCode);
   }
 
@@ -859,13 +780,9 @@ export class AimClientSession {
           : { ...msg, snapshotDataUrl: clamped };
     }
 
-    if (outgoing.type === 'JOIN' || outgoing.type === 'REJOIN') {
-      this.lastJoinPayload = outgoing;
-    }
-
     try {
-      if (this.conn && this.conn.open) {
-        this.conn.send(outgoing);
+      if (this.dc && this.dc.readyState === 'open') {
+        this.dc.send(JSON.stringify(outgoing));
         return true;
       }
     } catch {
@@ -877,7 +794,7 @@ export class AimClientSession {
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.heartbeatTimer = window.setInterval(() => {
-      if (this.destroyed || !this.conn || !this.conn.open) return;
+      if (this.destroyed || !this.dc || this.dc.readyState !== 'open') return;
       const sincePong = Date.now() - this.lastPongAt;
       if (this.awaitingPong && sincePong > 7500) {
         this.callbacks.onQuality('weak');
@@ -894,67 +811,44 @@ export class AimClientSession {
     }
   }
 
-  private clearTimer(kind: 'peerOpen' | 'connOpen' | 'joinResend' | 'joinAccept'): void {
-    if (kind === 'peerOpen' && this.peerOpenTimer !== null) {
-      window.clearTimeout(this.peerOpenTimer);
-      this.peerOpenTimer = null;
-    } else if (kind === 'connOpen' && this.connOpenTimer !== null) {
-      window.clearTimeout(this.connOpenTimer);
-      this.connOpenTimer = null;
-    } else if (kind === 'joinResend' && this.joinResendTimer !== null) {
-      window.clearTimeout(this.joinResendTimer);
-      this.joinResendTimer = null;
-    } else if (kind === 'joinAccept' && this.joinAcceptTimer !== null) {
-      window.clearTimeout(this.joinAcceptTimer);
-      this.joinAcceptTimer = null;
+  private clearConnectTimer(): void {
+    if (this.connectTimer !== null) {
+      window.clearTimeout(this.connectTimer);
+      this.connectTimer = null;
     }
   }
 
-  private clearAllTimers(): void {
-    this.clearTimer('peerOpen');
-    this.clearTimer('connOpen');
-    this.clearTimer('joinResend');
-    this.clearTimer('joinAccept');
+  private cleanupConnection(): void {
     this.stopHeartbeat();
-  }
-
-  private cleanupConnectionOnly(): void {
-    this.clearTimer('connOpen');
-    this.clearTimer('joinResend');
-    this.clearTimer('joinAccept');
-    this.stopHeartbeat();
-    this.clearIceWatcher();
-    if (this.conn) {
-      const oldConn = this.conn;
-      this.conn = null;
+    this.clearConnectTimer();
+    if (this.dc) {
       try {
-        oldConn.close();
+        this.dc.onopen = null;
+        this.dc.onmessage = null;
+        this.dc.onclose = null;
+        this.dc.onerror = null;
+        this.dc.close();
       } catch {
         // Ignore
       }
+      this.dc = null;
     }
-  }
-
-  private cleanupPeerOnly(): void {
-    this.clearTimer('peerOpen');
-    if (this.peer) {
-      const oldPeer = this.peer;
-      this.peer = null;
+    if (this.pc) {
       try {
-        oldPeer.destroy();
+        this.pc.oniceconnectionstatechange = null;
+        this.pc.onconnectionstatechange = null;
+        this.pc.ondatachannel = null;
+        this.pc.close();
       } catch {
         // Ignore
       }
+      this.pc = null;
     }
   }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    window.removeEventListener('online', this.handleOnlineOrVisible);
-    document.removeEventListener('visibilitychange', this.handleOnlineOrVisible);
-    this.clearAllTimers();
-    this.cleanupConnectionOnly();
-    this.cleanupPeerOnly();
+    this.cleanupConnection();
   }
 }

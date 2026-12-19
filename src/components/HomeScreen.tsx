@@ -1,6 +1,5 @@
-import { ArrowRight, Crosshair, Settings } from 'lucide-react';
-import { FormEvent, useEffect } from 'react';
-import { ConnectionMode, sanitizeRoomCode } from '../lib/network';
+import { ArrowRight, Crosshair, QrCode, Settings } from 'lucide-react';
+import { useEffect } from 'react';
 import { sound } from '../lib/sound';
 import { BrandLogo } from './BrandLogo';
 import { InstallAppRow } from './InstallAppRow';
@@ -8,35 +7,23 @@ import { InstallAppRow } from './InstallAppRow';
 interface HomeScreenProps {
   nickname: string;
   onNicknameChange: (value: string) => void;
-  joinCode: string;
-  onJoinCodeChange: (value: string) => void;
   onCreateRoom: () => void;
-  onJoinRoom: (code: string) => void;
+  onJoinWifiRoom: () => void;
   onPracticeMode: () => void;
   onOpenSettings: () => void;
-  isBusy: boolean;
-  statusMessage: string | null;
   errorMessage: string | null;
-  errorRef?: string | null;
-  connectionMode?: ConnectionMode;
 }
 
 export function HomeScreen({
   nickname,
   onNicknameChange,
-  joinCode,
-  onJoinCodeChange,
   onCreateRoom,
-  onJoinRoom,
+  onJoinWifiRoom,
   onPracticeMode,
   onOpenSettings,
-  isBusy,
-  statusMessage,
   errorMessage,
-  errorRef,
 }: HomeScreenProps) {
   const cleanName = nickname.trim();
-  const canJoin = sanitizeRoomCode(joinCode).length === 4 && !isBusy;
 
   useEffect(() => {
     const unlock = () => sound.unlock();
@@ -47,15 +34,6 @@ export function HomeScreen({
       window.removeEventListener('touchstart', unlock);
     };
   }, []);
-
-  const handleJoinSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    sound.unlock();
-    const cleaned = sanitizeRoomCode(joinCode);
-    if (cleaned.length === 4) {
-      onJoinRoom(cleaned);
-    }
-  };
 
   return (
     <div className="safe-top safe-bottom safe-x flex min-h-[100dvh] w-full max-w-full flex-col overflow-x-hidden bg-[#FAFAFB] text-[#0D0D0F]">
@@ -84,15 +62,15 @@ export function HomeScreen({
               Laser tag with your phone camera.
             </h1>
             <p className="mt-3 w-full break-words text-[15px] leading-relaxed text-[#5D6068]">
-              Pick a room code, scan your shirt colour, and start playing in
-              seconds. No sign-up, no extra gadgets needed.
+              Connect friends directly on the same Wi-Fi with a quick QR scan.
+              No internet server, no sign-up, no extra gadgets needed.
             </p>
           </div>
 
           {/* Primary Play Controls */}
-          <div className="w-full min-w-0 max-w-full space-y-6">
+          <div className="w-full min-w-0 max-w-full space-y-5">
             {/* Underline Nickname Input */}
-            <div className="w-full min-w-0 max-w-full">
+            <div className="w-full min-w-0 max-w-full pb-1">
               <label
                 htmlFor="player-nickname"
                 className="block text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase"
@@ -113,78 +91,34 @@ export function HomeScreen({
 
             <button
               type="button"
-              disabled={isBusy}
               onClick={() => {
                 sound.unlock();
                 onCreateRoom();
               }}
-              className="flex h-13 w-full max-w-full items-center justify-center gap-2 rounded-[6px] bg-[#0D0D0F] px-5 text-[15px] font-bold text-white transition-transform hover:bg-[#1E1E22] active:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex h-13 w-full max-w-full items-center justify-center gap-2 rounded-[6px] bg-[#0D0D0F] px-5 text-[15px] font-bold text-white transition-transform hover:bg-[#1E1E22] active:scale-[0.985]"
             >
-              <span>Create Room</span>
+              <span>Create Wi-Fi Room</span>
               <ArrowRight className="h-4 w-4 shrink-0" strokeWidth={2.2} />
             </button>
 
-            {/* Join Room Section separated by hairline */}
-            <div className="w-full min-w-0 max-w-full border-t border-[#E5E6EA] pt-6">
-              <form
-                onSubmit={handleJoinSubmit}
-                className="w-full min-w-0 max-w-full space-y-2"
-              >
-                <label
-                  htmlFor="join-room-code"
-                  className="block text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase"
-                >
-                  Have a room code
-                </label>
-                <div className="flex w-full min-w-0 max-w-full items-end gap-3">
-                  <input
-                    id="join-room-code"
-                    type="text"
-                    size={4}
-                    maxLength={4}
-                    value={joinCode}
-                    onChange={(e) =>
-                      onJoinCodeChange(sanitizeRoomCode(e.target.value))
-                    }
-                    placeholder="ABCD"
-                    autoCapitalize="characters"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    className="h-12 w-0 min-w-0 flex-1 rounded-none border-0 border-b border-[#C8CBD2] bg-transparent px-0 py-2 font-mono text-[22px] font-semibold tracking-[0.22em] text-[#0D0D0F] uppercase tabular-nums placeholder:tracking-[0.18em] placeholder:text-[#B4B7BF] transition-colors focus:border-[#0D0D0F] focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!canJoin}
-                    className="h-11 shrink-0 rounded-[6px] border border-[#0D0D0F] bg-transparent px-4 text-[13px] font-bold text-[#0D0D0F] transition-all hover:bg-[#0D0D0F] hover:text-white active:scale-[0.985] disabled:cursor-not-allowed disabled:border-[#C8CBD2] disabled:text-[#9A9DA6] disabled:hover:bg-transparent sm:px-5"
-                  >
-                    Join
-                  </button>
-                </div>
-              </form>
-            </div>
-
-            {/* Status / Error Feedback */}
-            {statusMessage && (
-              <p
-                className="w-full break-words text-sm font-medium text-[#0D0D0F]"
-                role="status"
-                aria-live="polite"
-              >
-                {statusMessage}
-              </p>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                sound.unlock();
+                onJoinWifiRoom();
+              }}
+              className="flex h-12 w-full max-w-full items-center justify-center gap-2 rounded-[6px] border border-[#0D0D0F] bg-transparent px-5 text-[15px] font-bold text-[#0D0D0F] transition-colors hover:bg-[#0D0D0F] hover:text-white active:scale-[0.985]"
+            >
+              <QrCode className="h-4 w-4 shrink-0" strokeWidth={2} />
+              <span>Join Wi-Fi Room</span>
+            </button>
 
             {errorMessage && (
               <p
                 className="w-full break-words text-sm font-medium leading-relaxed text-[#C81E2B]"
                 role="alert"
               >
-                <span>{errorMessage}</span>
-                {errorRef && (
-                  <span className="ml-1.5 inline-block font-mono text-[11px] font-normal text-[#8B8E96]">
-                    Ref: {errorRef}
-                  </span>
-                )}
+                {errorMessage}
               </p>
             )}
 
@@ -192,15 +126,17 @@ export function HomeScreen({
             <div className="w-full min-w-0 max-w-full border-t border-[#E5E6EA] pt-4">
               <button
                 type="button"
-                disabled={isBusy}
                 onClick={() => {
                   sound.unlock();
                   onPracticeMode();
                 }}
-                className="flex min-h-[44px] w-full max-w-full items-center justify-between gap-2 px-0 text-left text-[14px] font-semibold text-[#0D0D0F] transition-colors hover:text-[#C81E2B] disabled:opacity-50"
+                className="flex min-h-[44px] w-full max-w-full items-center justify-between gap-2 px-0 text-left text-[14px] font-semibold text-[#0D0D0F] transition-colors hover:text-[#C81E2B]"
               >
                 <span className="inline-flex min-w-0 items-center gap-2.5">
-                  <Crosshair className="h-4 w-4 shrink-0 text-[#5D6068]" strokeWidth={1.85} />
+                  <Crosshair
+                    className="h-4 w-4 shrink-0 text-[#5D6068]"
+                    strokeWidth={1.85}
+                  />
                   <span className="truncate">
                     Practice Mode{cleanName ? ` as ${cleanName}` : ''}
                   </span>
