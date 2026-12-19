@@ -3,6 +3,7 @@ import { FormEvent, useEffect } from 'react';
 import { sanitizeRoomCode } from '../lib/network';
 import { sound } from '../lib/sound';
 import { BrandLogo } from './BrandLogo';
+import { InstallAppRow } from './InstallAppRow';
 
 interface HomeScreenProps {
   nickname: string;
@@ -201,6 +202,9 @@ export function HomeScreen({
                 </span>
               </button>
             </div>
+
+            {/* Zero-Card Install App Row (auto-hides when installed) */}
+            <InstallAppRow variant="home" />
           </div>
         </div>
       </main>

@@ -10,6 +10,7 @@ import {
   resetNetworkConfig,
   saveNetworkConfig,
 } from '../lib/storage';
+import { InstallAppRow } from './InstallAppRow';
 
 interface SettingsModalProps {
   settings: LocalSettings;
@@ -279,6 +280,9 @@ export function SettingsModal({
               })}
             </div>
           </div>
+
+          {/* Zero-Card Install App Row (auto-hides when installed) */}
+          <InstallAppRow variant="settings" />
 
           {/* Collapsible Advanced Network */}
           <div className="py-5">
