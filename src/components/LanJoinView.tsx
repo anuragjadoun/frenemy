@@ -1,9 +1,10 @@
 import { ArrowLeft } from 'lucide-react';
+import QRCode from 'qrcode';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isLanOfferCode } from '../lib/lanCodec';
+import { splitLanErrorAndDiag } from '../lib/network';
 import { BrandLogo } from './BrandLogo';
 import { LanQrScanner } from './LanQrScanner';
-import { QrCanvas } from './QrCanvas';
 
 interface LanJoinViewProps {
   onOfferScanned: (
@@ -43,12 +44,16 @@ export function LanJoinView({
 }: LanJoinViewProps) {
   const [step, setStep] = useState<JoinStep>('scan');
   const [answerCode, setAnswerCode] = useState<string>('');
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorDiag, setErrorDiag] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const runIdRef = useRef(0);
 
   useEffect(() => {
     return () => {
+      runIdRef.current += 1;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -57,21 +62,55 @@ export function LanJoinView({
 
   useEffect(() => {
     if (connectionError) {
-      setErrorMsg(connectionError);
+      const parsed = splitLanErrorAndDiag(connectionError);
+      setErrorMsg(parsed.message);
+      setErrorDiag(parsed.diag);
       setStep('error');
     }
   }, [connectionError]);
 
   const handleDecodedOffer = useCallback(
     async (raw: string) => {
+      const runId = ++runIdRef.current;
       setErrorMsg(null);
+      setErrorDiag(null);
+      setQrDataUrl('');
+      setAnswerCode('');
       setStep('generating');
+
       const result = await onOfferScanned(raw);
-      if (result.ok) {
-        setAnswerCode(result.answerCode);
+      if (runIdRef.current !== runId) return;
+
+      if (!result.ok) {
+        const parsed = splitLanErrorAndDiag(result.error);
+        setErrorMsg(parsed.message);
+        setErrorDiag(parsed.diag);
+        setStep('error');
+        return;
+      }
+
+      setAnswerCode(result.answerCode);
+
+      try {
+        const dataUrl = await QRCode.toDataURL(result.answerCode, {
+          errorCorrectionLevel: 'L',
+          margin: 3,
+          width: 280,
+          color: {
+            dark: '#0D0D0F',
+            light: '#FFFFFF',
+          },
+        });
+        if (runIdRef.current !== runId) return;
+        if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+          throw new Error('empty-qr');
+        }
+        setQrDataUrl(dataUrl);
         setStep('show-answer');
-      } else {
-        setErrorMsg(result.error);
+      } catch {
+        if (runIdRef.current !== runId) return;
+        setErrorMsg('Could not render reply QR image. Use Copy reply below or try again.');
+        setErrorDiag('Diag: friend | local:none | remote:none | ice:none | dc:none | pair:ok | qr-fail');
         setStep('error');
       }
     },
@@ -79,8 +118,11 @@ export function LanJoinView({
   );
 
   const handleTryAgain = () => {
+    runIdRef.current += 1;
     setErrorMsg(null);
+    setErrorDiag(null);
     setAnswerCode('');
+    setQrDataUrl('');
     setCopied(false);
     onResetAttempt();
     setStep('scan');
@@ -164,10 +206,10 @@ export function LanJoinView({
             </div>
 
             <div className="border-t border-b border-[#E5E6EA] py-5">
-              <QrCanvas
-                value={answerCode}
-                size={248}
-                label="Friend reply QR code"
+              <img
+                src={qrDataUrl}
+                alt="Friend reply QR code"
+                className="mx-auto block h-auto w-full max-w-[280px] bg-white"
               />
             </div>
 
@@ -192,13 +234,20 @@ export function LanJoinView({
 
         {step === 'error' && (
           <div className="w-full min-w-0 space-y-6">
-            <p
-              className="w-full break-words text-[14px] font-medium leading-relaxed text-[#C81E2B]"
-              role="alert"
-            >
-              {errorMsg ??
-                "Couldn't connect on Wi-Fi — make sure all phones are on the exact same Wi-Fi and router allows device-to-device connections."}
-            </p>
+            <div className="space-y-2">
+              <p
+                className="w-full break-words text-[14px] font-medium leading-relaxed text-[#C81E2B]"
+                role="alert"
+              >
+                {errorMsg ??
+                  "Couldn't connect on Wi-Fi — make sure all phones are on the exact same Wi-Fi and router allows device-to-device connections."}
+              </p>
+              {errorDiag && (
+                <p className="w-full break-all font-mono text-[10px] leading-snug text-[#8B8E96]">
+                  {errorDiag}
+                </p>
+              )}
+            </div>
             <div className="flex flex-col items-center gap-3">
               <button
                 type="button"
@@ -207,6 +256,15 @@ export function LanJoinView({
               >
                 Try Again
               </button>
+              {answerCode && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyReply()}
+                  className="min-h-[40px] text-[13px] font-semibold text-[#0D0D0F] underline underline-offset-4"
+                >
+                  {copied ? 'Reply copied' : 'Copy reply'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onCancel}

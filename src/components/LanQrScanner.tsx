@@ -12,7 +12,7 @@ interface LanQrScannerProps {
 }
 
 const SCAN_INTERVAL_MS = 83; // ~12 fps
-const MAX_SCAN_WIDTH = 480;
+const MAX_SCAN_SIDE = 960;
 
 export function LanQrScanner({
   title,
@@ -70,8 +70,8 @@ export function LanQrScanner({
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: 'environment' },
-            width: { ideal: 640 },
-            height: { ideal: 480 },
+            width: { ideal: 1280 },
+            height: { ideal: 960 },
           },
           audio: false,
         });
@@ -94,7 +94,8 @@ export function LanQrScanner({
           const cvs = canvasRef.current;
           if (!vid || !cvs || vid.readyState < 2 || vid.videoWidth === 0) return;
 
-          const scale = Math.min(1, MAX_SCAN_WIDTH / vid.videoWidth);
+          const maxDim = Math.max(vid.videoWidth, vid.videoHeight);
+          const scale = Math.min(1, MAX_SCAN_SIDE / maxDim);
           const w = Math.max(160, Math.round(vid.videoWidth * scale));
           const h = Math.max(120, Math.round(vid.videoHeight * scale));
           if (cvs.width !== w) cvs.width = w;

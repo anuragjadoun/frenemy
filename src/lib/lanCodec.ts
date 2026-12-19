@@ -2,11 +2,13 @@ export type LanSignalType = 'offer' | 'answer';
 
 export interface DecodedLanSignal {
   type: LanSignalType;
+  pairId: string;
   sdp: string;
 }
 
 interface CompactSignalPayload {
   t: 'o' | 'a';
+  p: string;
   s: string;
 }
 
@@ -54,16 +56,6 @@ function base64UrlToBytes(b64url: string): Uint8Array {
     out[i] = binary.charCodeAt(i);
   }
   return out;
-}
-
-function normalizeSdpForEncode(sdp: string): string {
-  return (
-    sdp
-      .replace(/\r?\n/g, '\r\n')
-      .split('\r\n')
-      .filter((line) => line.trim().length > 0)
-      .join('\r\n') + '\r\n'
-  );
 }
 
 function hasDeflateRaw(): boolean {
@@ -119,11 +111,15 @@ export function isLanAnswerCode(raw: string): boolean {
 
 export async function encodeLanCode(
   type: LanSignalType,
+  pairId: string,
   sdp: string
 ): Promise<string> {
+  const cleanPairId = pairId.trim().toUpperCase().slice(0, 8);
   const payload: CompactSignalPayload = {
     t: type === 'offer' ? 'o' : 'a',
-    s: normalizeSdpForEncode(sdp),
+    p: cleanPairId,
+    // Preserve full unmodified SDP
+    s: sdp,
   };
   const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
 
@@ -195,6 +191,8 @@ export async function decodeLanCode(
       !parsed ||
       typeof parsed.s !== 'string' ||
       parsed.s.length < 20 ||
+      typeof parsed.p !== 'string' ||
+      parsed.p.trim().length < 2 ||
       (parsed.t !== 'o' && parsed.t !== 'a')
     ) {
       return null;
@@ -205,7 +203,8 @@ export async function decodeLanCode(
 
     return {
       type: decodedType,
-      sdp: normalizeSdpForEncode(parsed.s),
+      pairId: parsed.p.trim().toUpperCase(),
+      sdp: parsed.s,
     };
   } catch {
     return null;

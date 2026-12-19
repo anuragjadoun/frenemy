@@ -4,6 +4,11 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { describeColorName } from '../lib/colorMatch';
 import { isLanAnswerCode } from '../lib/lanCodec';
 import {
+  queryCameraPermissionState,
+  requestCameraUnlock,
+  splitLanErrorAndDiag,
+} from '../lib/network';
+import {
   ConnectionQuality,
   DetectionStrictness,
   HSV,
@@ -51,7 +56,14 @@ const STRICTNESS_OPTIONS: { label: string; value: DetectionStrictness }[] = [
   { label: 'Forgiving', value: 'forgiving' },
 ];
 
-type PairingStep = 'idle' | 'generating' | 'show-offer' | 'scan-answer' | 'connecting' | 'error';
+type PairingStep =
+  | 'idle'
+  | 'camera-prompt'
+  | 'generating'
+  | 'show-offer'
+  | 'scan-answer'
+  | 'connecting'
+  | 'error';
 
 function copyFallback(text: string): boolean {
   try {
@@ -97,7 +109,7 @@ export function LobbyScreen({
   const [offerCode, setOfferCode] = useState<string>('');
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [pairingErrorMsg, setPairingErrorMsg] = useState<string | null>(null);
-  const [pairingErrorRef, setPairingErrorRef] = useState<string | null>(null);
+  const [pairingErrorDiag, setPairingErrorDiag] = useState<string | null>(null);
   const [copiedOffer, setCopiedOffer] = useState(false);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteValue, setPasteValue] = useState('');
@@ -135,7 +147,7 @@ export function LobbyScreen({
       setOfferCode('');
       setQrDataUrl('');
       setPairingErrorMsg(null);
-      setPairingErrorRef(null);
+      setPairingErrorDiag(null);
       setPasteOpen(false);
       setPasteValue('');
       setPasteError(null);
@@ -144,10 +156,11 @@ export function LobbyScreen({
 
   // Surface Wi-Fi pairing watchdog error if connection stalls after scanning answer
   useEffect(() => {
-    if (pairError && activePairId && pairError.pairId === activePairId) {
+    if (pairError && (!activePairId || pairError.pairId === activePairId)) {
       clearGenTimeout();
-      setPairingErrorMsg(pairError.message);
-      setPairingErrorRef('wifi-timeout');
+      const parsed = splitLanErrorAndDiag(pairError.message);
+      setPairingErrorMsg(parsed.message);
+      setPairingErrorDiag(parsed.diag);
       setPairingStep('error');
     }
   }, [pairError, activePairId, clearGenTimeout]);
@@ -158,19 +171,15 @@ export function LobbyScreen({
   const missingColorsCount = room.players.filter((p) => !p.colorHex).length;
   const roomFull = room.players.length >= MAX_PLAYERS;
 
-  const startAddFriend = useCallback(async () => {
+  const generateOfferQr = useCallback(async () => {
     if (!onCreateLanOffer) return;
     const runId = ++pairingRunIdRef.current;
     clearGenTimeout();
 
-    if (activePairId) {
-      onCancelLanOffer?.(activePairId);
-    }
-    setActivePairId(null);
     setOfferCode('');
     setQrDataUrl('');
     setPairingErrorMsg(null);
-    setPairingErrorRef(null);
+    setPairingErrorDiag(null);
     setPasteOpen(false);
     setPasteValue('');
     setPasteError(null);
@@ -182,9 +191,10 @@ export function LobbyScreen({
       genTimeoutRef.current = null;
       if (pairingRunIdRef.current !== runId) return;
       pairingRunIdRef.current += 1;
-      onCancelLanOffer?.();
       setPairingErrorMsg('Could not prepare Wi-Fi QR in time. Tap Retry QR.');
-      setPairingErrorRef('offer-timeout');
+      setPairingErrorDiag(
+        'Diag: host | local:none | remote:none | ice:none | dc:none | pair:ok | offer-timeout'
+      );
       setPairingStep('error');
     }, 6000);
 
@@ -194,7 +204,6 @@ export function LobbyScreen({
     try {
       const created = await onCreateLanOffer();
       if (pairingRunIdRef.current !== runId) {
-        onCancelLanOffer?.(created.pairId);
         return;
       }
       pairId = created.pairId;
@@ -202,9 +211,10 @@ export function LobbyScreen({
 
       if (!code || code.trim().length < 20) {
         clearGenTimeout();
-        onCancelLanOffer?.(pairId);
         setPairingErrorMsg('Could not encode Wi-Fi pairing code. Tap Retry QR.');
-        setPairingErrorRef('encode-fail');
+        setPairingErrorDiag(
+          'Diag: host | local:none | remote:none | ice:none | dc:none | pair:ok | encode-fail'
+        );
         setPairingStep('error');
         return;
       }
@@ -214,13 +224,18 @@ export function LobbyScreen({
     } catch (err) {
       clearGenTimeout();
       if (pairingRunIdRef.current !== runId) return;
-      const errRef = (err as { refCode?: string } | null)?.refCode ?? 'offer-timeout';
+      const errObj = err as { message?: string; refCode?: string; diag?: string } | null;
+      const parsed = splitLanErrorAndDiag(errObj?.message);
       setPairingErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Could not generate Wi-Fi QR code. Tap Retry QR.'
+        parsed.message || 'Could not generate Wi-Fi QR code. Tap Retry QR.'
       );
-      setPairingErrorRef(errRef);
+      setPairingErrorDiag(
+        errObj?.diag ??
+          parsed.diag ??
+          `Diag: host | local:none | remote:none | ice:none | dc:none | pair:ok | ${
+            errObj?.refCode ?? 'offer-timeout'
+          }`
+      );
       setPairingStep('error');
       return;
     }
@@ -228,8 +243,8 @@ export function LobbyScreen({
     try {
       const dataUrl = await QRCode.toDataURL(code, {
         errorCorrectionLevel: 'L',
-        margin: 2,
-        width: 260,
+        margin: 3,
+        width: 280,
         color: {
           dark: '#0D0D0F',
           light: '#FFFFFF',
@@ -248,10 +263,31 @@ export function LobbyScreen({
       setPairingErrorMsg(
         'Could not render QR image. Use Copy code below or tap Retry QR.'
       );
-      setPairingErrorRef('qr-fail');
+      setPairingErrorDiag(
+        'Diag: host | local:none | remote:none | ice:none | dc:none | pair:ok | qr-fail'
+      );
       setPairingStep('error');
     }
-  }, [activePairId, clearGenTimeout, onCancelLanOffer, onCreateLanOffer]);
+  }, [clearGenTimeout, onCreateLanOffer]);
+
+  const startAddFriend = useCallback(async () => {
+    if (!onCreateLanOffer) return;
+    setPairingErrorMsg(null);
+    setPairingErrorDiag(null);
+
+    const permState = await queryCameraPermissionState();
+    if (permState === 'prompt') {
+      setPairingStep('camera-prompt');
+      return;
+    }
+
+    await generateOfferQr();
+  }, [generateOfferQr, onCreateLanOffer]);
+
+  const handleAllowCameraAndShowQr = useCallback(async () => {
+    await requestCameraUnlock();
+    await generateOfferQr();
+  }, [generateOfferQr]);
 
   const handleCancelPairing = useCallback(() => {
     pairingRunIdRef.current += 1;
@@ -266,7 +302,7 @@ export function LobbyScreen({
     setOfferCode('');
     setQrDataUrl('');
     setPairingErrorMsg(null);
-    setPairingErrorRef(null);
+    setPairingErrorDiag(null);
     setPasteOpen(false);
     setPasteValue('');
     setPasteError(null);
@@ -274,14 +310,17 @@ export function LobbyScreen({
 
   const handleAcceptAnswerCode = useCallback(
     async (raw: string) => {
-      if (!activePairId || !onAcceptLanAnswer) return;
+      if (!onAcceptLanAnswer) return;
       setPairingErrorMsg(null);
+      setPairingErrorDiag(null);
       setPasteError(null);
       setPairingStep('connecting');
 
-      const result = await onAcceptLanAnswer(activePairId, raw);
+      const result = await onAcceptLanAnswer(activePairId ?? '', raw);
       if (!result.ok) {
-        setPairingErrorMsg(result.error);
+        const parsed = splitLanErrorAndDiag(result.error);
+        setPairingErrorMsg(parsed.message);
+        setPairingErrorDiag(parsed.diag);
         setPairingStep('error');
       }
     },
@@ -405,13 +444,36 @@ export function LobbyScreen({
                 </div>
               )}
 
+              {pairingStep === 'camera-prompt' && (
+                <div className="space-y-3 py-2 text-center">
+                  <p className="text-[13px] text-[#5D6068]">
+                    Allow camera briefly so phones can share a direct local Wi-Fi address.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleAllowCameraAndShowQr()}
+                    className="flex h-12 w-full max-w-full items-center justify-center gap-2 rounded-[6px] bg-[#0D0D0F] px-4 text-[14px] font-bold text-white transition-transform hover:bg-[#1E1E22] active:scale-[0.985]"
+                  >
+                    <Camera className="h-4 w-4 shrink-0" strokeWidth={2} />
+                    <span>Allow Camera &amp; Show QR</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCancelPairing}
+                    className="min-h-[36px] text-[12px] font-medium text-[#5D6068] underline underline-offset-4"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+
               {pairingStep === 'generating' && (
                 <div className="py-4 text-center">
                   <p className="text-[14px] font-semibold text-[#0D0D0F]">
                     Preparing Wi-Fi QR...
                   </p>
                   <p className="mt-1 text-[12px] text-[#5D6068]">
-                    Allow camera if asked so phones can see each other locally.
+                    Gathering local Wi-Fi address. Hold on a second.
                   </p>
                 </div>
               )}
@@ -425,7 +487,7 @@ export function LobbyScreen({
                   <img
                     src={qrDataUrl}
                     alt="Wi-Fi room QR"
-                    className="mx-auto block h-auto w-full max-w-[260px] bg-white p-1"
+                    className="mx-auto block h-auto w-full max-w-[280px] bg-white"
                   />
 
                   <button
@@ -509,17 +571,19 @@ export function LobbyScreen({
 
               {pairingStep === 'error' && (
                 <div className="space-y-4 pt-1">
-                  <p
-                    className="w-full break-words text-[13px] font-medium leading-relaxed text-[#C81E2B]"
-                    role="alert"
-                  >
-                    <span>{pairingErrorMsg}</span>
-                    {pairingErrorRef && (
-                      <span className="ml-1.5 inline-block font-mono text-[11px] font-normal text-[#8B8E96]">
-                        Ref: {pairingErrorRef}
-                      </span>
+                  <div className="space-y-1.5">
+                    <p
+                      className="w-full break-words text-[13px] font-medium leading-relaxed text-[#C81E2B]"
+                      role="alert"
+                    >
+                      {pairingErrorMsg}
+                    </p>
+                    {pairingErrorDiag && (
+                      <p className="w-full break-all font-mono text-[10px] leading-snug text-[#8B8E96]">
+                        {pairingErrorDiag}
+                      </p>
                     )}
-                  </p>
+                  </div>
                   <div className="flex flex-wrap items-center gap-3">
                     <button
                       type="button"
