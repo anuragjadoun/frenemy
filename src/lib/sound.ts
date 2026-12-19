@@ -1,5 +1,7 @@
 // Pre-baked OfflineAudioContext stereo Web Audio engine — <5ms trigger latency, peak-normalized loudness.
 
+import type { WeaponId } from '../types';
+
 const GUNSHOT_VARIANTS = 4;
 const PEAK_TARGET = 0.96;
 
@@ -146,15 +148,21 @@ class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private shotBuffers: AudioBuffer[] = [];
+  private smgBuffers: AudioBuffer[] = [];
+  private shotgunBuffers: AudioBuffer[] = [];
+  private sniperBuffers: AudioBuffer[] = [];
   private fallbackShotBuffer: AudioBuffer | null = null;
   private hitBuffer: AudioBuffer | null = null;
+  private critBuffer: AudioBuffer | null = null;
   private missBuffer: AudioBuffer | null = null;
   private emptyBuffer: AudioBuffer | null = null;
   private reloadBuffer: AudioBuffer | null = null;
+  private shotgunReloadBuffer: AudioBuffer | null = null;
   private damageBuffer: AudioBuffer | null = null;
   private eliminatedBuffer: AudioBuffer | null = null;
   private lockBuffer: AudioBuffer | null = null;
   private victoryBuffer: AudioBuffer | null = null;
+  private lastShotAtMs = 0;
   private baking = false;
   private baked = false;
   private visListenerBound = false;
@@ -235,29 +243,58 @@ class SoundEngine {
     if (this.baking || this.baked) return;
     this.baking = true;
     try {
-      const shots = await Promise.all(
-        Array.from({ length: GUNSHOT_VARIANTS }, (_, idx) =>
-          this.bakeGunshotVariant(sampleRate, idx)
-        )
-      );
-      this.shotBuffers = shots.filter((b): b is AudioBuffer => Boolean(b));
+      const [
+        pistolShots,
+        smgShots,
+        shotgunShots,
+        sniperShots,
+        hit,
+        crit,
+        miss,
+        empty,
+        reload,
+        shotgunReload,
+        damage,
+        eliminated,
+        lock,
+        victory,
+      ] = await Promise.all([
+        Promise.all(
+          Array.from({ length: GUNSHOT_VARIANTS }, (_, idx) =>
+            this.bakeGunshotVariant(sampleRate, idx)
+          )
+        ),
+        Promise.all(
+          Array.from({ length: 3 }, (_, idx) => this.bakeSmgVariant(sampleRate, idx))
+        ),
+        Promise.all(
+          Array.from({ length: 2 }, (_, idx) => this.bakeShotgunVariant(sampleRate, idx))
+        ),
+        Promise.all(
+          Array.from({ length: 2 }, (_, idx) => this.bakeSniperVariant(sampleRate, idx))
+        ),
+        this.bakeHit(sampleRate),
+        this.bakeCrit(sampleRate),
+        this.bakeMiss(sampleRate),
+        this.bakeEmpty(sampleRate),
+        this.bakeReload(sampleRate),
+        this.bakeShotgunReload(sampleRate),
+        this.bakeDamage(sampleRate),
+        this.bakeEliminated(sampleRate),
+        this.bakeLock(sampleRate),
+        this.bakeVictory(sampleRate),
+      ]);
 
-      const [hit, miss, empty, reload, damage, eliminated, lock, victory] =
-        await Promise.all([
-          this.bakeHit(sampleRate),
-          this.bakeMiss(sampleRate),
-          this.bakeEmpty(sampleRate),
-          this.bakeReload(sampleRate),
-          this.bakeDamage(sampleRate),
-          this.bakeEliminated(sampleRate),
-          this.bakeLock(sampleRate),
-          this.bakeVictory(sampleRate),
-        ]);
-
+      this.shotBuffers = pistolShots.filter((b): b is AudioBuffer => Boolean(b));
+      this.smgBuffers = smgShots.filter((b): b is AudioBuffer => Boolean(b));
+      this.shotgunBuffers = shotgunShots.filter((b): b is AudioBuffer => Boolean(b));
+      this.sniperBuffers = sniperShots.filter((b): b is AudioBuffer => Boolean(b));
       this.hitBuffer = hit;
+      this.critBuffer = crit;
       this.missBuffer = miss;
       this.emptyBuffer = empty;
       this.reloadBuffer = reload;
+      this.shotgunReloadBuffer = shotgunReload;
       this.damageBuffer = damage;
       this.eliminatedBuffer = eliminated;
       this.lockBuffer = lock;
@@ -420,6 +457,274 @@ class SoundEngine {
     return normalizeBuffer(rendered, PEAK_TARGET);
   }
 
+  /**
+   * Fast metallic SMG crack (0.34s tight tail so 80ms rapid auto-fire stays crisp).
+   */
+  private async bakeSmgVariant(
+    sampleRate: number,
+    variant: number
+  ): Promise<AudioBuffer | null> {
+    const off = createOfflineContext(sampleRate, 0.34);
+    if (!off) return null;
+    const pitch = 0.96 + variant * 0.045;
+
+    const comp = off.createDynamicsCompressor();
+    comp.threshold.setValueAtTime(-12, 0);
+    comp.ratio.setValueAtTime(10, 0);
+    comp.attack.setValueAtTime(0.001, 0);
+    comp.release.setValueAtTime(0.05, 0);
+    comp.connect(off.destination);
+
+    // Sharp metallic snap
+    const snap = off.createBufferSource();
+    snap.buffer = fillWhiteNoise(off, 0.055);
+    const bp = off.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(3600 * pitch, 0);
+    bp.Q.setValueAtTime(0.9, 0);
+    const clip = off.createWaveShaper();
+    clip.curve = makeAsymmetricDriveCurve(6.0, 4.4);
+    const sg = off.createGain();
+    sg.gain.setValueAtTime(0.001, 0);
+    sg.gain.linearRampToValueAtTime(1.35, 0.001);
+    sg.gain.exponentialRampToValueAtTime(0.001, 0.048);
+    snap.connect(bp);
+    bp.connect(clip);
+    clip.connect(sg);
+    sg.connect(comp);
+    snap.start(0);
+
+    // Tight mid punch
+    const mid = off.createBufferSource();
+    mid.buffer = fillPinkNoise(off, 0.14);
+    const lp = off.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(4200 * pitch, 0);
+    lp.frequency.exponentialRampToValueAtTime(220, 0.13);
+    const mg = off.createGain();
+    mg.gain.setValueAtTime(0.001, 0);
+    mg.gain.linearRampToValueAtTime(1.15, 0.002);
+    mg.gain.exponentialRampToValueAtTime(0.001, 0.135);
+    mid.connect(lp);
+    lp.connect(mg);
+    mg.connect(comp);
+    mid.start(0);
+
+    // Punchy high-kick body
+    const sub = off.createOscillator();
+    sub.type = 'triangle';
+    sub.frequency.setValueAtTime(280 * pitch, 0);
+    sub.frequency.exponentialRampToValueAtTime(48, 0.075);
+    const subG = off.createGain();
+    subG.gain.setValueAtTime(0.001, 0);
+    subG.gain.linearRampToValueAtTime(1.0, 0.0012);
+    subG.gain.exponentialRampToValueAtTime(0.001, 0.08);
+    sub.connect(subG);
+    subG.connect(comp);
+    sub.start(0);
+    sub.stop(0.085);
+
+    // Crisp bolt clack
+    const bolt = off.createBufferSource();
+    bolt.buffer = fillWhiteNoise(off, 0.03);
+    const bbp = off.createBiquadFilter();
+    bbp.type = 'bandpass';
+    bbp.frequency.setValueAtTime(2650 * pitch, 0.028);
+    bbp.Q.setValueAtTime(4.5, 0.028);
+    const bg = off.createGain();
+    bg.gain.setValueAtTime(0.001, 0.028);
+    bg.gain.linearRampToValueAtTime(0.65, 0.03);
+    bg.gain.exponentialRampToValueAtTime(0.001, 0.056);
+    bolt.connect(bbp);
+    bbp.connect(bg);
+    bg.connect(comp);
+    bolt.start(0.028);
+
+    return normalizeBuffer(await off.startRendering(), 0.94);
+  }
+
+  /**
+   * Heavy boomy Shotgun cannon blast (1.05s with deep chest thump and wide echo).
+   */
+  private async bakeShotgunVariant(
+    sampleRate: number,
+    variant: number
+  ): Promise<AudioBuffer | null> {
+    const off = createOfflineContext(sampleRate, 1.05);
+    if (!off) return null;
+    const pitch = 0.92 + variant * 0.06;
+
+    const comp = off.createDynamicsCompressor();
+    comp.threshold.setValueAtTime(-12, 0);
+    comp.ratio.setValueAtTime(12, 0);
+    comp.attack.setValueAtTime(0.001, 0);
+    comp.release.setValueAtTime(0.1, 0);
+    comp.connect(off.destination);
+
+    const ir = createDarkWarehouseIR(off, 0.95, variant + 1);
+    const echo = off.createConvolver();
+    echo.buffer = ir;
+    const echoGain = off.createGain();
+    echoGain.gain.setValueAtTime(0.62, 0);
+    echo.connect(echoGain);
+    echoGain.connect(comp);
+
+    // Massive blast roar
+    const blast = off.createBufferSource();
+    blast.buffer = fillPinkNoise(off, 0.48);
+    const lp = off.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.Q.setValueAtTime(3.2, 0);
+    lp.frequency.setValueAtTime(5200 * pitch, 0);
+    lp.frequency.exponentialRampToValueAtTime(95, 0.45);
+    const drive = off.createWaveShaper();
+    drive.curve = makeAsymmetricDriveCurve(6.2, 4.4);
+    const bg = off.createGain();
+    bg.gain.setValueAtTime(0.001, 0);
+    bg.gain.linearRampToValueAtTime(1.65, 0.002);
+    bg.gain.exponentialRampToValueAtTime(0.001, 0.46);
+    blast.connect(lp);
+    lp.connect(drive);
+    drive.connect(bg);
+    bg.connect(comp);
+    bg.connect(echo);
+    blast.start(0);
+
+    // Brutal low-end boom
+    const sub = off.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(190 * pitch, 0);
+    sub.frequency.exponentialRampToValueAtTime(26, 0.28);
+    const subClip = off.createWaveShaper();
+    subClip.curve = makeAsymmetricDriveCurve(4.4, 3.8);
+    const sg = off.createGain();
+    sg.gain.setValueAtTime(0.001, 0);
+    sg.gain.linearRampToValueAtTime(1.5, 0.002);
+    sg.gain.exponentialRampToValueAtTime(0.001, 0.3);
+    sub.connect(subClip);
+    subClip.connect(sg);
+    sg.connect(comp);
+    sub.start(0);
+    sub.stop(0.32);
+
+    // High crack burst
+    const crack = off.createBufferSource();
+    crack.buffer = fillWhiteNoise(off, 0.045);
+    const hp = off.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.setValueAtTime(1800, 0);
+    const cg = off.createGain();
+    cg.gain.setValueAtTime(0.001, 0);
+    cg.gain.linearRampToValueAtTime(1.4, 0.001);
+    cg.gain.exponentialRampToValueAtTime(0.001, 0.042);
+    crack.connect(hp);
+    hp.connect(cg);
+    cg.connect(comp);
+    cg.connect(echo);
+    crack.start(0);
+
+    return normalizeBuffer(await off.startRendering(), PEAK_TARGET);
+  }
+
+  /**
+   * Thunderous Sniper supersonic crack + massive canyon slapback (1.2s).
+   */
+  private async bakeSniperVariant(
+    sampleRate: number,
+    variant: number
+  ): Promise<AudioBuffer | null> {
+    const off = createOfflineContext(sampleRate, 1.2);
+    if (!off) return null;
+    const pitch = 0.96 + variant * 0.04;
+
+    const comp = off.createDynamicsCompressor();
+    comp.threshold.setValueAtTime(-10, 0);
+    comp.ratio.setValueAtTime(12, 0);
+    comp.attack.setValueAtTime(0.001, 0);
+    comp.release.setValueAtTime(0.12, 0);
+    comp.connect(off.destination);
+
+    const ir = createDarkWarehouseIR(off, 1.12, variant + 2);
+    const echo = off.createConvolver();
+    echo.buffer = ir;
+    const eg = off.createGain();
+    eg.gain.setValueAtTime(0.75, 0);
+    echo.connect(eg);
+    eg.connect(comp);
+
+    // Supersonic whip crack
+    const crack = off.createBufferSource();
+    crack.buffer = fillWhiteNoise(off, 0.04);
+    const bp = off.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(4200 * pitch, 0);
+    bp.Q.setValueAtTime(0.65, 0);
+    const cc = off.createWaveShaper();
+    cc.curve = makeAsymmetricDriveCurve(6.8, 5.2);
+    const cg = off.createGain();
+    cg.gain.setValueAtTime(0.001, 0);
+    cg.gain.linearRampToValueAtTime(1.65, 0.0008);
+    cg.gain.exponentialRampToValueAtTime(0.001, 0.036);
+    crack.connect(bp);
+    bp.connect(cc);
+    cc.connect(cg);
+    cg.connect(comp);
+    cg.connect(echo);
+    crack.start(0);
+
+    // Huge thunder body
+    const roar = off.createBufferSource();
+    roar.buffer = fillPinkNoise(off, 0.72);
+    const lp = off.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(6400 * pitch, 0);
+    lp.frequency.exponentialRampToValueAtTime(120, 0.68);
+    const rc = off.createWaveShaper();
+    rc.curve = makeAsymmetricDriveCurve(5.5, 4.0);
+    const rg = off.createGain();
+    rg.gain.setValueAtTime(0.001, 0);
+    rg.gain.linearRampToValueAtTime(1.5, 0.002);
+    rg.gain.exponentialRampToValueAtTime(0.001, 0.7);
+    roar.connect(lp);
+    lp.connect(rc);
+    rc.connect(rg);
+    rg.connect(comp);
+    rg.connect(echo);
+    roar.start(0);
+
+    // Deep sub shockwave
+    const sub = off.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(220 * pitch, 0);
+    sub.frequency.exponentialRampToValueAtTime(24, 0.34);
+    const sg = off.createGain();
+    sg.gain.setValueAtTime(0.001, 0);
+    sg.gain.linearRampToValueAtTime(1.4, 0.0015);
+    sg.gain.exponentialRampToValueAtTime(0.001, 0.36);
+    sub.connect(sg);
+    sg.connect(comp);
+    sub.start(0);
+    sub.stop(0.38);
+
+    // Distant echo tail
+    const tail = off.createBufferSource();
+    tail.buffer = fillPinkNoise(off, 1.08);
+    const tbp = off.createBiquadFilter();
+    tbp.type = 'bandpass';
+    tbp.frequency.setValueAtTime(760, 0.08);
+    tbp.frequency.exponentialRampToValueAtTime(175, 1.12);
+    const tg = off.createGain();
+    tg.gain.setValueAtTime(0.001, 0.08);
+    tg.gain.linearRampToValueAtTime(0.45, 0.14);
+    tg.gain.exponentialRampToValueAtTime(0.001, 1.16);
+    tail.connect(tbp);
+    tbp.connect(tg);
+    tg.connect(comp);
+    tail.start(0.08);
+
+    return normalizeBuffer(await off.startRendering(), PEAK_TARGET);
+  }
+
   private async bakeHit(sampleRate: number): Promise<AudioBuffer | null> {
     const off = createOfflineContext(sampleRate, 0.14);
     if (!off) return null;
@@ -457,6 +762,50 @@ class SoundEngine {
     thud.stop(0.065);
 
     return normalizeBuffer(await off.startRendering(), 0.92);
+  }
+
+  /**
+   * Sharp double-crunch Crit / Headshot hit confirmation sound.
+   */
+  private async bakeCrit(sampleRate: number): Promise<AudioBuffer | null> {
+    const off = createOfflineContext(sampleRate, 0.22);
+    if (!off) return null;
+    const noise = fillWhiteNoise(off, 0.12);
+
+    const crunch = (offset: number, freq: number, q: number, amp: number, dur: number) => {
+      const src = off.createBufferSource();
+      src.buffer = noise;
+      const bp = off.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(freq, offset);
+      bp.Q.setValueAtTime(q, offset);
+      const g = off.createGain();
+      g.gain.setValueAtTime(0.001, offset);
+      g.gain.linearRampToValueAtTime(amp, offset + 0.0012);
+      g.gain.exponentialRampToValueAtTime(0.001, offset + dur);
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(off.destination);
+      src.start(offset);
+    };
+    crunch(0, 1450, 2.2, 1.1, 0.036);
+    crunch(0.042, 2900, 3.0, 1.25, 0.048);
+
+    // High crystalline confirmation ping
+    const ping = off.createOscillator();
+    ping.type = 'triangle';
+    ping.frequency.setValueAtTime(1680, 0.038);
+    ping.frequency.exponentialRampToValueAtTime(2480, 0.095);
+    const pg = off.createGain();
+    pg.gain.setValueAtTime(0.001, 0.038);
+    pg.gain.linearRampToValueAtTime(0.55, 0.042);
+    pg.gain.exponentialRampToValueAtTime(0.001, 0.19);
+    ping.connect(pg);
+    pg.connect(off.destination);
+    ping.start(0.038);
+    ping.stop(0.2);
+
+    return normalizeBuffer(await off.startRendering(), PEAK_TARGET);
   }
 
   private async bakeMiss(sampleRate: number): Promise<AudioBuffer | null> {
@@ -525,6 +874,39 @@ class SoundEngine {
     metalClick(0.36, 2600, 4.5, 0.042, 0.9);
     metalClick(0.46, 1750, 3.8, 0.068, 1.0);
     return normalizeBuffer(await off.startRendering(), 0.9);
+  }
+
+  /**
+   * Classic heavy shotgun pump "chk-chk" reload rack.
+   */
+  private async bakeShotgunReload(sampleRate: number): Promise<AudioBuffer | null> {
+    const off = createOfflineContext(sampleRate, 0.76);
+    if (!off) return null;
+    const noise = fillWhiteNoise(off, 0.18);
+    const rack = (t: number, f1: number, f2: number, dur: number, amp: number) => {
+      const s = off.createBufferSource();
+      s.buffer = noise;
+      const bp = off.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(f1, t);
+      bp.frequency.exponentialRampToValueAtTime(f2, t + dur);
+      bp.Q.setValueAtTime(2.6, t);
+      const g = off.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(amp, t + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      s.connect(bp);
+      bp.connect(g);
+      g.connect(off.destination);
+      s.start(t);
+    };
+    // "CHK" back pull
+    rack(0.08, 1450, 920, 0.085, 1.05);
+    rack(0.1, 2900, 2100, 0.045, 0.65);
+    // "CHK" forward slam
+    rack(0.36, 1180, 1850, 0.095, 1.2);
+    rack(0.39, 3100, 1650, 0.055, 0.85);
+    return normalizeBuffer(await off.startRendering(), 0.94);
   }
 
   private async bakeDamage(sampleRate: number): Promise<AudioBuffer | null> {
@@ -671,22 +1053,41 @@ class SoundEngine {
     }
   }
 
-  playShot(): void {
+  playShot(weapon: WeaponId = 'pistol'): void {
     if (this.muted) return;
     if (!this.ctx || this.ctx.state === 'closed') {
       this.unlock();
     }
-    const pool = this.shotBuffers;
+    const pool =
+      weapon === 'smg' && this.smgBuffers.length > 0
+        ? this.smgBuffers
+        : weapon === 'shotgun' && this.shotgunBuffers.length > 0
+          ? this.shotgunBuffers
+          : weapon === 'sniper' && this.sniperBuffers.length > 0
+            ? this.sniperBuffers
+            : this.shotBuffers;
+
     const buf =
       pool.length > 0
         ? pool[Math.floor(Math.random() * pool.length)]
         : this.fallbackShotBuffer;
+
+    // Gentle headroom ducking only when rapid SMG shots overlap tightly
+    const now = performance.now();
+    const rapidOverlap = weapon === 'smg' && now - this.lastShotAtMs < 130;
+    this.lastShotAtMs = now;
+    const gainValue = rapidOverlap ? 0.8 : 1.0;
+
     const jitter = 0.97 + Math.random() * 0.06; // ±3% organic pitch variation
-    this.playBuffer(buf, jitter, 1.0);
+    this.playBuffer(buf, jitter, gainValue);
   }
 
   playHit(): void {
     this.playBuffer(this.hitBuffer, 0.98 + Math.random() * 0.04, 1.0);
+  }
+
+  playCrit(): void {
+    this.playBuffer(this.critBuffer ?? this.hitBuffer, 0.99 + Math.random() * 0.03, 1.0);
   }
 
   playHitMarker(): void {
@@ -701,8 +1102,12 @@ class SoundEngine {
     this.playBuffer(this.emptyBuffer, 1.0, 1.0);
   }
 
-  playReload(): void {
-    this.playBuffer(this.reloadBuffer, 1.0, 1.0);
+  playReload(weapon: WeaponId = 'pistol'): void {
+    const buf =
+      weapon === 'shotgun' && this.shotgunReloadBuffer
+        ? this.shotgunReloadBuffer
+        : this.reloadBuffer;
+    this.playBuffer(buf, 1.0, 1.0);
   }
 
   playDamage(): void {

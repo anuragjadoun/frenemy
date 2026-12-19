@@ -3,14 +3,18 @@ import { useEffect, useRef, useState } from 'react';
 import { describeColorName } from '../lib/colorMatch';
 import { poseDetector } from '../lib/poseDetector';
 import { sound } from '../lib/sound';
+import { SELECTABLE_WEAPONS, WEAPONS } from '../lib/weapons';
 import {
   ConnectionQuality,
   DetectionStrictness,
+  GameMode,
   HSV,
   MAX_PLAYERS,
   MatchDurationOption,
   MatchSettings,
   RoomState,
+  TeamId,
+  WeaponId,
 } from '../types';
 import { BrandLogo } from './BrandLogo';
 import { ColorScanner } from './ColorScanner';
@@ -22,6 +26,10 @@ interface LobbyScreenProps {
   selfQuality: ConnectionQuality;
   onUpdateSettings: (next: MatchSettings) => void;
   onSaveColor: (colorHex: string, hsv: HSV) => void;
+  onSelectWeapon: (weapon: WeaponId) => void;
+  onSwapTeam: (targetPlayerId: string, team: TeamId) => void;
+  onAutoBalanceTeams: () => void;
+  onSelectBoss: (bossPlayerId: string) => void;
   onToggleReady: () => void;
   onStartMatch: (force?: boolean) => void;
   onLeaveRoom: () => void;
@@ -36,6 +44,13 @@ const DURATION_OPTIONS: { label: string; value: MatchDurationOption }[] = [
   { label: '5m', value: 300 },
   { label: 'Open', value: 0 },
 ];
+const MODE_OPTIONS: { label: string; value: GameMode }[] = [
+  { label: 'FFA', value: 'ffa' },
+  { label: 'Teams', value: 'teams' },
+  { label: 'Juggernaut', value: 'juggernaut' },
+  { label: 'Sniper', value: 'sniper' },
+];
+
 const STRICTNESS_OPTIONS: { label: string; value: DetectionStrictness }[] = [
   { label: 'Strict', value: 'strict' },
   { label: 'Normal', value: 'normal' },
@@ -80,6 +95,10 @@ export function LobbyScreen({
   selfQuality,
   onUpdateSettings,
   onSaveColor,
+  onSelectWeapon,
+  onSwapTeam,
+  onAutoBalanceTeams,
+  onSelectBoss,
   onToggleReady,
   onStartMatch,
   onLeaveRoom,
@@ -100,9 +119,14 @@ export function LobbyScreen({
   }, []);
 
   const me = room.players.find((p) => p.id === selfId);
+  const mode: GameMode = room.settings.mode ?? 'ffa';
+  const alphaCount = room.players.filter((p) => (p.team ?? 'alpha') === 'alpha').length;
+  const betaCount = room.players.filter((p) => p.team === 'beta').length;
+  const teamsValid = mode !== 'teams' || (alphaCount >= 2 && betaCount >= 2);
   const allColorsLocked =
     room.players.length > 0 && room.players.every((p) => Boolean(p.colorHex));
   const missingColorsCount = room.players.filter((p) => !p.colorHex).length;
+  const myWeapon: WeaponId = mode === 'sniper' ? 'sniper' : me?.weapon ?? 'pistol';
 
   const getShareUrl = () => {
     if (typeof window === 'undefined') return '';
@@ -232,9 +256,31 @@ export function LobbyScreen({
         <section className="w-full min-w-0 max-w-full">
           <div className="mb-2 flex items-center justify-between text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase">
             <span>Players</span>
-            <span className="font-mono tabular-nums">
-              {room.players.length}/{MAX_PLAYERS}
-            </span>
+            <div className="flex items-center gap-3">
+              {mode === 'teams' && (
+                <span className="font-mono tabular-nums">
+                  <strong className="text-[#0D0D0F]">A:{alphaCount}</strong>
+                  {' / '}
+                  <strong className="text-[#C81E2B]">B:{betaCount}</strong>
+                </span>
+              )}
+              {mode === 'teams' && isHost && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.unlock();
+                    sound.playLock();
+                    onAutoBalanceTeams();
+                  }}
+                  className="text-[11px] font-bold tracking-[0.06em] text-[#0D0D0F] underline underline-offset-4 active:scale-95"
+                >
+                  Auto Balance
+                </button>
+              )}
+              <span className="font-mono tabular-nums">
+                {room.players.length}/{MAX_PLAYERS}
+              </span>
+            </div>
           </div>
 
           <div className="divide-y divide-[#E5E6EA] border-t border-b border-[#E5E6EA]">
@@ -243,6 +289,13 @@ export function LobbyScreen({
               const colourLabel = player.hsv
                 ? describeColorName(player.hsv)
                 : 'Unscanned';
+              const playerTeam: TeamId = player.team === 'beta' ? 'beta' : 'alpha';
+              const isBoss =
+                mode === 'juggernaut' &&
+                (room.settings.bossPlayerId
+                  ? room.settings.bossPlayerId === player.id
+                  : player.isHost);
+              const canSwapTeam = isHost || isMe;
 
               return (
                 <div
@@ -250,7 +303,6 @@ export function LobbyScreen({
                   className="flex min-h-[56px] w-full min-w-0 items-center justify-between gap-3 py-3"
                 >
                   <div className="flex min-w-0 flex-1 items-center gap-3">
-                    {/* Tiny color swatch dot */}
                     <span
                       className={`h-3.5 w-3.5 shrink-0 rounded-full ${
                         player.colorHex
@@ -289,18 +341,61 @@ export function LobbyScreen({
                         />
                         <span className="truncate">
                           {qualityLabel(player.quality, player.connected)} · {colourLabel}
+                          {mode !== 'sniper' && player.weapon
+                            ? ` · ${WEAPONS[player.weapon].label}`
+                            : ''}
                         </span>
                       </div>
                     </div>
                   </div>
 
-                  <span
-                    className={`shrink-0 text-[11px] font-semibold tracking-[0.08em] uppercase ${
-                      player.ready ? 'text-[#0D0D0F]' : 'text-[#8B8E96]'
-                    }`}
-                  >
-                    {player.ready ? 'Ready' : 'Waiting'}
-                  </span>
+                  <div className="flex shrink-0 items-center gap-2.5">
+                    {mode === 'teams' && (
+                      <button
+                        type="button"
+                        disabled={!canSwapTeam}
+                        onClick={() => {
+                          sound.unlock();
+                          sound.playLock();
+                          onSwapTeam(player.id, playerTeam === 'alpha' ? 'beta' : 'alpha');
+                        }}
+                        className={`min-h-[30px] rounded-[4px] border px-2 text-[10px] font-bold tracking-[0.08em] uppercase transition-none active:scale-95 disabled:cursor-default ${
+                          playerTeam === 'beta'
+                            ? 'border-[#C81E2B] text-[#C81E2B]'
+                            : 'border-[#0D0D0F] text-[#0D0D0F]'
+                        }`}
+                      >
+                        {playerTeam === 'beta' ? 'Beta' : 'Alpha'}
+                      </button>
+                    )}
+
+                    {mode === 'juggernaut' && (
+                      <button
+                        type="button"
+                        disabled={!isHost}
+                        onClick={() => {
+                          sound.unlock();
+                          sound.playLock();
+                          onSelectBoss(player.id);
+                        }}
+                        className={`min-h-[30px] rounded-[4px] border px-2 text-[10px] font-bold tracking-[0.08em] uppercase transition-none active:scale-95 disabled:cursor-default ${
+                          isBoss
+                            ? 'border-[#C81E2B] bg-[#C81E2B] text-white'
+                            : 'border-[#E5E6EA] text-[#8B8E96]'
+                        }`}
+                      >
+                        {isBoss ? 'Boss' : 'Hunter'}
+                      </button>
+                    )}
+
+                    <span
+                      className={`shrink-0 text-[11px] font-semibold tracking-[0.08em] uppercase ${
+                        player.ready ? 'text-[#0D0D0F]' : 'text-[#8B8E96]'
+                      }`}
+                    >
+                      {player.ready ? 'Ready' : 'Waiting'}
+                    </span>
+                  </div>
                 </div>
               );
             })}
@@ -355,6 +450,50 @@ export function LobbyScreen({
           </div>
         </section>
 
+        {/* Flat Hairline Loadout Picker */}
+        <section className="w-full min-w-0 max-w-full border-t border-[#E5E6EA] pt-5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase">
+              Loadout
+            </span>
+            {mode === 'sniper' ? (
+              <span className="text-[12px] font-bold tracking-[0.04em] text-[#C81E2B]">
+                Sniper (locked)
+              </span>
+            ) : (
+              <div className="flex items-center gap-2">
+                {SELECTABLE_WEAPONS.map((wid) => {
+                  const active = myWeapon === wid;
+                  return (
+                    <button
+                      key={wid}
+                      type="button"
+                      onClick={() => {
+                        sound.unlock();
+                        sound.playLock();
+                        onSelectWeapon(wid);
+                      }}
+                      className={`min-h-[34px] rounded-[4px] px-2.5 text-[12px] font-bold transition-none active:scale-95 ${
+                        active
+                          ? 'bg-[#0D0D0F] text-white'
+                          : 'text-[#5D6068] hover:text-[#0D0D0F]'
+                      }`}
+                    >
+                      {WEAPONS[wid].label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+          <p className="mt-1.5 text-[11px] text-[#5D6068]">
+            {WEAPONS[myWeapon].damage} dmg · {WEAPONS[myWeapon].magSize}{' '}
+            {WEAPONS[myWeapon].magSize === 1 ? 'round' : 'rounds'} ·{' '}
+            {(WEAPONS[myWeapon].reloadMs / 1000).toFixed(1)}s reload
+            {WEAPONS[myWeapon].autoFire ? ' · hold to spray' : ''}
+          </p>
+        </section>
+
         {/* Sleek Flat Hairline Match Setup */}
         <section className="w-full min-w-0 max-w-full border-t border-[#E5E6EA] pt-6">
           <p className="mb-3 text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase">
@@ -363,6 +502,32 @@ export function LobbyScreen({
 
           {isHost ? (
             <div className="divide-y divide-[#E5E6EA]">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 py-3.5">
+                <span className="text-[13px] font-semibold text-[#0D0D0F]">
+                  Mode
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {MODE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => {
+                        sound.unlock();
+                        sound.playLock();
+                        onUpdateSettings({ ...room.settings, mode: opt.value });
+                      }}
+                      className={`min-h-[34px] rounded-[4px] px-2 text-[12px] font-semibold transition-none active:scale-95 ${
+                        mode === opt.value
+                          ? 'bg-[#0D0D0F] text-white'
+                          : 'text-[#5D6068] hover:text-[#0D0D0F]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="flex min-w-0 items-center justify-between gap-3 py-3.5">
                 <span className="text-[13px] font-semibold text-[#0D0D0F]">
                   Health
@@ -513,7 +678,7 @@ export function LobbyScreen({
               <div className="w-full min-w-0 space-y-2.5 pt-5">
                 <button
                   type="button"
-                  disabled={!allColorsLocked}
+                  disabled={!allColorsLocked || !teamsValid}
                   onClick={() => {
                     sound.unlock();
                     sound.playLock();
@@ -525,7 +690,13 @@ export function LobbyScreen({
                   <span>Start Match</span>
                 </button>
 
-                {!allColorsLocked && (
+                {!teamsValid && (
+                  <p className="text-[12px] font-medium text-[#C81E2B]" role="status">
+                    Need at least 2 players per team (2v2 min).
+                  </p>
+                )}
+
+                {teamsValid && !allColorsLocked && (
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#5D6068]">
                     <span className="min-w-0 break-words">
                       {missingColorsCount}{' '}
@@ -546,6 +717,12 @@ export function LobbyScreen({
           ) : (
             <div className="w-full min-w-0 space-y-4">
               <div className="divide-y divide-[#E5E6EA] border-t border-b border-[#E5E6EA] text-[13px]">
+                <div className="flex justify-between gap-2 py-3">
+                  <span className="text-[#5D6068]">Mode</span>
+                  <span className="font-semibold text-[#0D0D0F]">
+                    {MODE_OPTIONS.find((m) => m.value === mode)?.label ?? 'FFA'}
+                  </span>
+                </div>
                 <div className="flex justify-between gap-2 py-3">
                   <span className="text-[#5D6068]">Health</span>
                   <span className="font-mono font-semibold text-[#0D0D0F] tabular-nums">

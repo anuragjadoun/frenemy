@@ -11,7 +11,6 @@ import {
   ConnectionMode,
   HostPeerHandle,
   WakeLockGuard,
-  clampHitSnapshot,
   generateRoomCode,
   getConnectionMode,
   sanitizeRoomCode,
@@ -28,11 +27,14 @@ import {
   saveLocalSettings,
   saveNickname,
 } from './lib/storage';
+import { WEAPONS, getEffectiveWeapon } from './lib/weapons';
 import {
   ClientToHostMessage,
   ConnectionQuality,
   DEFAULT_MATCH_SETTINGS,
+  DeltaPacket,
   DisputeAlert,
+  GameMode,
   HSV,
   HitProof,
   HostToClientMessage,
@@ -42,6 +44,8 @@ import {
   PlayerState,
   RoomState,
   ScreenId,
+  TeamId,
+  WeaponId,
 } from './types';
 
 function createEmptyPlayer(
@@ -70,6 +74,12 @@ function createEmptyPlayer(
     shots: 0,
     hits: 0,
     lastSeenAt: Date.now(),
+    team: 'alpha',
+    isBoss: false,
+    weapon: 'pistol',
+    crits: 0,
+    revengeKills: 0,
+    lastAttackerId: null,
   };
 }
 
@@ -280,15 +290,37 @@ export default function App() {
       const current = roomRef.current;
       if (!current || current.phase === 'ended') return;
 
+      const mode: GameMode = current.settings.mode ?? 'ffa';
       const sorted = [...current.players].sort(
         (a, b) => b.kills - a.kills || b.hp - a.hp || b.hits - a.hits
       );
+
+      let winningTeam: RoomState['winningTeam'] = null;
+      let alphaKills = 0;
+      let betaKills = 0;
+      for (const p of current.players) {
+        if (p.team === 'alpha') alphaKills += p.kills;
+        if (p.team === 'beta') betaKills += p.kills;
+      }
+
+      if (mode === 'teams') {
+        if (alphaKills > betaKills) winningTeam = 'alpha';
+        else if (betaKills > alphaKills) winningTeam = 'beta';
+        else winningTeam = null;
+      } else if (mode === 'juggernaut') {
+        const boss = current.players.find((p) => p.isBoss);
+        winningTeam = boss && boss.alive ? 'boss' : 'hunters';
+      }
+
       const next: RoomState = {
         ...current,
         phase: 'ended',
         timeRemainingSec: reason === 'time' ? 0 : current.timeRemainingSec,
         winnerId: sorted[0]?.id ?? null,
         endReason: reason,
+        winningTeam,
+        alphaKills,
+        betaKills,
       };
 
       commitHostState(next, { type: 'MATCH_END', state: { ...next, lastSyncAt: Date.now() } });
@@ -315,7 +347,7 @@ export default function App() {
           return {
             ...p,
             alive: true,
-            hp: current.settings.maxHp,
+            hp: p.isBoss ? 300 : current.settings.maxHp,
             respawnAt: null,
           };
         }
@@ -339,14 +371,23 @@ export default function App() {
         }
       }
 
-      // Broadcast only on meaningful change OR every 5 seconds for timer sync
-      const dueForTimerSync = now - lastBroadcastSyncRef.current >= 5000;
-      if (changed || dueForTimerSync) {
+      // Full STATE_SYNC only when a respawn actually completes; ultra-compact timer delta every 5s
+      if (changed) {
         commitHostState({
           ...current,
           players: updatedPlayers,
           timeRemainingSec,
         });
+      } else if (now - lastBroadcastSyncRef.current >= 5000) {
+        lastBroadcastSyncRef.current = now;
+        const next: RoomState = {
+          ...current,
+          timeRemainingSec,
+          lastSyncAt: now,
+        };
+        roomRef.current = next;
+        setRoom(next);
+        hostSessionRef.current?.broadcastDelta({ t: 'tm', rem: timeRemainingSec });
       }
     }, 500);
   }, [commitHostState, endMatchAsHost]);
@@ -432,6 +473,8 @@ export default function App() {
         }
 
         host.bindPlayer(msg.playerId, conn);
+        const alphaCount = current.players.filter((p) => p.team === 'alpha').length;
+        const betaCount = current.players.filter((p) => p.team === 'beta').length;
         const newPlayer = createEmptyPlayer(
           msg.playerId,
           msg.nickname,
@@ -440,6 +483,7 @@ export default function App() {
           msg.colorHex,
           msg.hsv
         );
+        newPlayer.team = alphaCount <= betaCount ? 'alpha' : 'beta';
         const next: RoomState = {
           ...current,
           players: [...current.players, newPlayer],
@@ -490,6 +534,8 @@ export default function App() {
             ready: msg.ready !== undefined ? msg.ready : p.ready,
             colorHex: msg.colorHex !== undefined ? msg.colorHex : p.colorHex,
             hsv: msg.hsv !== undefined ? msg.hsv : p.hsv,
+            team: msg.team !== undefined ? msg.team : p.team,
+            weapon: msg.weapon !== undefined ? msg.weapon : p.weapon,
             lastSeenAt: Date.now(),
           };
         });
@@ -502,7 +548,6 @@ export default function App() {
         const updatedPlayers = current.players.map((p) =>
           p.id === senderId ? { ...p, shots: p.shots + 1 } : p
         );
-        // Update locally without flooding network on every missed shot
         const next = { ...current, players: updatedPlayers };
         roomRef.current = next;
         setRoom(next);
@@ -511,6 +556,8 @@ export default function App() {
 
       if (msg.type === 'HIT_CLAIM') {
         if (current.phase !== 'playing') return;
+        const dedupId =
+          msg.shotId || `hit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         if (msg.shotId) {
           if (processedShotIdsRef.current.has(msg.shotId)) return;
           if (processedShotIdsRef.current.size > 500) {
@@ -523,23 +570,59 @@ export default function App() {
         if (!attacker || !target || !attacker.alive || !target.alive) return;
         if (attacker.id === target.id) return;
 
-        const damage = current.settings.damagePerHit;
+        const mode: GameMode = current.settings.mode ?? 'ffa';
+
+        // Strict Friendly Fire OFF
+        if (mode === 'teams' && attacker.team && target.team && attacker.team === target.team) {
+          return;
+        }
+        if (mode === 'juggernaut' && !attacker.isBoss && !target.isBoss) {
+          return;
+        }
+
+        // Authoritative weapon + mode damage calculation
+        const weaponId = getEffectiveWeapon(msg.weapon ?? attacker.weapon, mode);
+        let damage = WEAPONS[weaponId].damage;
+        if (mode === 'juggernaut' && attacker.isBoss) {
+          damage *= 2;
+        }
+        const isCrit = Boolean(msg.crit);
+        if (isCrit && mode !== 'sniper') {
+          damage *= 2;
+        }
+        const isRevenge = Boolean(
+          mode !== 'sniper' &&
+            attacker.lastAttackerId &&
+            attacker.lastAttackerId === target.id
+        );
+        if (isRevenge) {
+          damage += 2;
+        }
+
         const newHp = Math.max(0, target.hp - damage);
         const knockedOut = newHp <= 0;
-        const hitId = `hit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const now = Date.now();
 
         const hit: HitProof = {
-          hitId,
+          hitId: dedupId,
           attackerId: attacker.id,
           attackerName: attacker.nickname,
           targetId: target.id,
           targetName: target.nickname,
           damage,
           newHp,
-          timestamp: Date.now(),
-          snapshotDataUrl: msg.snapshotDataUrl,
+          timestamp: now,
+          crit: isCrit,
+          revenge: isRevenge,
         };
-        hitHistoryRef.current.set(hitId, hit);
+        hitHistoryRef.current.set(dedupId, hit);
+
+        let alphaKills = current.alphaKills ?? 0;
+        let betaKills = current.betaKills ?? 0;
+        if (knockedOut && mode === 'teams') {
+          if (attacker.team === 'alpha') alphaKills += 1;
+          else if (attacker.team === 'beta') betaKills += 1;
+        }
 
         const updatedPlayers = current.players.map((p) => {
           if (p.id === attacker.id) {
@@ -547,6 +630,14 @@ export default function App() {
               ...p,
               hits: p.hits + 1,
               kills: knockedOut ? p.kills + 1 : p.kills,
+              crits: isCrit ? (p.crits ?? 0) + 1 : (p.crits ?? 0),
+              revengeKills: isRevenge
+                ? (p.revengeKills ?? 0) + (knockedOut ? 1 : 0)
+                : (p.revengeKills ?? 0),
+              lastAttackerId:
+                knockedOut && p.lastAttackerId === target.id
+                  ? null
+                  : p.lastAttackerId,
             };
           }
           if (p.id === target.id) {
@@ -555,34 +646,63 @@ export default function App() {
               hp: newHp,
               alive: !knockedOut,
               deaths: knockedOut ? p.deaths + 1 : p.deaths,
+              lastAttackerId: attacker.id,
               respawnAt:
                 knockedOut && current.settings.respawnEnabled
-                  ? Date.now() + current.settings.respawnDelaySec * 1000
+                  ? now + current.settings.respawnDelaySec * 1000
                   : null,
             };
           }
           return p;
         });
 
-        const lightHit: HitProof = { ...hit, snapshotDataUrl: undefined };
         const next: RoomState = {
           ...current,
           players: updatedPlayers,
-          lastHit: lightHit,
-          lastSyncAt: Date.now(),
+          lastHit: hit,
+          lastSyncAt: now,
+          alphaKills,
+          betaKills,
         };
+        roomRef.current = next;
+        setRoom(next);
 
-        commitHostState(next, { type: 'HIT_CONFIRMED', hit, state: next });
+        // Broadcast ONLY ultra-compact delta packet over MQTT (zero full STATE_SYNC spam)
+        host.broadcastDelta({
+          t: 'h',
+          s: dedupId,
+          f: attacker.id,
+          v: target.id,
+          d: damage,
+          c: isCrit ? 1 : 0,
+          rv: isRevenge ? 1 : 0,
+          hp: newHp,
+          ko: knockedOut ? 1 : 0,
+        });
 
         if (target.id === selfId) {
           showHitProofTemporarily(hit);
         }
 
-        // Check elimination win condition when respawn is off
-        if (!current.settings.respawnEnabled && current.players.length > 1) {
-          const aliveCount = updatedPlayers.filter((p) => p.alive).length;
-          if (aliveCount <= 1) {
-            window.setTimeout(() => endMatchAsHost('elimination'), 900);
+        // Check win conditions
+        if (current.players.length > 1) {
+          if (mode === 'teams' && !current.settings.respawnEnabled) {
+            const alphaAlive = updatedPlayers.some((p) => p.team === 'alpha' && p.alive);
+            const betaAlive = updatedPlayers.some((p) => p.team === 'beta' && p.alive);
+            if (!alphaAlive || !betaAlive) {
+              window.setTimeout(() => endMatchAsHost('elimination'), 900);
+            }
+          } else if (mode === 'juggernaut') {
+            const bossAlive = updatedPlayers.some((p) => p.isBoss && p.alive);
+            const huntersAlive = updatedPlayers.some((p) => !p.isBoss && p.alive);
+            if (!bossAlive || !huntersAlive) {
+              window.setTimeout(() => endMatchAsHost('elimination'), 900);
+            }
+          } else if (!current.settings.respawnEnabled) {
+            const aliveCount = updatedPlayers.filter((p) => p.alive).length;
+            if (aliveCount <= 1) {
+              window.setTimeout(() => endMatchAsHost('elimination'), 900);
+            }
           }
         }
         return;
@@ -727,6 +847,110 @@ export default function App() {
     ]
   );
 
+  const handleClientDelta = useCallback(
+    (pkt: DeltaPacket) => {
+      const current = roomRef.current;
+      if (!current) return;
+
+      if (pkt.t === 'tm') {
+        const next: RoomState = {
+          ...current,
+          timeRemainingSec: pkt.rem,
+          lastSyncAt: Date.now(),
+        };
+        roomRef.current = next;
+        setRoom(next);
+        return;
+      }
+
+      if (pkt.t === 'h') {
+        if (processedShotIdsRef.current.has(pkt.s)) return;
+        if (processedShotIdsRef.current.size > 500) {
+          processedShotIdsRef.current.clear();
+        }
+        processedShotIdsRef.current.add(pkt.s);
+
+        const attacker = current.players.find((p) => p.id === pkt.f);
+        const target = current.players.find((p) => p.id === pkt.v);
+        if (!attacker || !target) return;
+
+        const knockedOut = pkt.ko === 1;
+        const isCrit = pkt.c === 1;
+        const isRevenge = pkt.rv === 1;
+        const now = Date.now();
+        const mode: GameMode = current.settings.mode ?? 'ffa';
+
+        let alphaKills = current.alphaKills ?? 0;
+        let betaKills = current.betaKills ?? 0;
+        if (knockedOut && mode === 'teams') {
+          if (attacker.team === 'alpha') alphaKills += 1;
+          else if (attacker.team === 'beta') betaKills += 1;
+        }
+
+        const updatedPlayers = current.players.map((p) => {
+          if (p.id === attacker.id) {
+            return {
+              ...p,
+              hits: p.hits + 1,
+              kills: knockedOut ? p.kills + 1 : p.kills,
+              crits: isCrit ? (p.crits ?? 0) + 1 : (p.crits ?? 0),
+              revengeKills: isRevenge
+                ? (p.revengeKills ?? 0) + (knockedOut ? 1 : 0)
+                : (p.revengeKills ?? 0),
+              lastAttackerId:
+                knockedOut && p.lastAttackerId === target.id
+                  ? null
+                  : p.lastAttackerId,
+            };
+          }
+          if (p.id === target.id) {
+            return {
+              ...p,
+              hp: pkt.hp,
+              alive: !knockedOut,
+              deaths: knockedOut ? p.deaths + 1 : p.deaths,
+              lastAttackerId: attacker.id,
+              respawnAt:
+                knockedOut && current.settings.respawnEnabled
+                  ? now + current.settings.respawnDelaySec * 1000
+                  : null,
+            };
+          }
+          return p;
+        });
+
+        const hit: HitProof = {
+          hitId: pkt.s,
+          attackerId: attacker.id,
+          attackerName: attacker.nickname,
+          targetId: target.id,
+          targetName: target.nickname,
+          damage: pkt.d,
+          newHp: pkt.hp,
+          timestamp: now,
+          crit: isCrit,
+          revenge: isRevenge,
+        };
+
+        const next: RoomState = {
+          ...current,
+          players: updatedPlayers,
+          lastHit: hit,
+          lastSyncAt: now,
+          alphaKills,
+          betaKills,
+        };
+        roomRef.current = next;
+        setRoom(next);
+
+        if (target.id === selfId) {
+          showHitProofTemporarily(hit);
+        }
+      }
+    },
+    [selfId, showHitProofTemporarily]
+  );
+
   const handleClientMessage = useCallback(
     (msg: HostToClientMessage) => {
       switch (msg.type) {
@@ -765,6 +989,7 @@ export default function App() {
           break;
         }
         case 'MATCH_START': {
+          processedShotIdsRef.current.clear();
           roomRef.current = msg.state;
           setRoom(msg.state);
           setActiveHitProof(null);
@@ -867,6 +1092,9 @@ export default function App() {
           onMessage: (msg) => {
             handleClientMessage(msg);
           },
+          onDelta: (pkt) => {
+            handleClientDelta(pkt);
+          },
           onFailed: (friendlyMessage, refCode) => {
             setIsJoiningRoom(false);
             setErrorMessage(friendlyMessage);
@@ -879,7 +1107,7 @@ export default function App() {
       clientSessionRef.current = session;
       session.start();
     },
-    [handleClientMessage, selfId]
+    [handleClientDelta, handleClientMessage, selfId]
   );
 
   // ---------------------------------------------------------------------------
@@ -889,10 +1117,93 @@ export default function App() {
   const handleUpdateSettings = useCallback(
     (next: MatchSettings) => {
       if (!isHost || !roomRef.current) return;
+      const current = roomRef.current;
+      let players = current.players;
+      let bossPlayerId = next.bossPlayerId ?? current.settings.bossPlayerId ?? null;
+
+      if (next.mode === 'teams' && players.some((p) => !p.team)) {
+        players = players.map((p, idx) => ({
+          ...p,
+          team: p.team ?? (idx % 2 === 0 ? 'alpha' : 'beta'),
+        }));
+      }
+      if (next.mode === 'juggernaut' && !bossPlayerId) {
+        bossPlayerId = selfId;
+      }
+
+      commitHostState({
+        ...current,
+        players,
+        settings: { ...next, bossPlayerId },
+        timeRemainingSec: next.durationSec,
+      });
+    },
+    [commitHostState, isHost, selfId]
+  );
+
+  const handleSelectWeapon = useCallback(
+    (weapon: WeaponId) => {
+      if (isHost && roomRef.current) {
+        commitHostState({
+          ...roomRef.current,
+          players: roomRef.current.players.map((p) =>
+            p.id === selfId ? { ...p, weapon } : p
+          ),
+        });
+      } else if (clientSessionRef.current) {
+        clientSessionRef.current.send({
+          type: 'UPDATE_PLAYER',
+          playerId: selfId,
+          weapon,
+        });
+      }
+    },
+    [commitHostState, isHost, selfId]
+  );
+
+  const handleSwapTeam = useCallback(
+    (targetPlayerId: string, team: TeamId) => {
+      if (isHost && roomRef.current) {
+        commitHostState({
+          ...roomRef.current,
+          players: roomRef.current.players.map((p) =>
+            p.id === targetPlayerId ? { ...p, team } : p
+          ),
+        });
+      } else if (targetPlayerId === selfId && clientSessionRef.current) {
+        clientSessionRef.current.send({
+          type: 'UPDATE_PLAYER',
+          playerId: selfId,
+          team,
+        });
+      }
+    },
+    [commitHostState, isHost, selfId]
+  );
+
+  const handleAutoBalanceTeams = useCallback(() => {
+    if (!isHost || !roomRef.current) return;
+    const current = roomRef.current;
+    const shuffled = [...current.players].sort(() => Math.random() - 0.5);
+    const teamById = new Map<string, TeamId>();
+    shuffled.forEach((p, idx) => {
+      teamById.set(p.id, idx % 2 === 0 ? 'alpha' : 'beta');
+    });
+    commitHostState({
+      ...current,
+      players: current.players.map((p) => ({
+        ...p,
+        team: teamById.get(p.id) ?? 'alpha',
+      })),
+    });
+  }, [commitHostState, isHost]);
+
+  const handleSelectBoss = useCallback(
+    (bossPlayerId: string) => {
+      if (!isHost || !roomRef.current) return;
       commitHostState({
         ...roomRef.current,
-        settings: next,
-        timeRemainingSec: next.durationSec,
+        settings: { ...roomRef.current.settings, bossPlayerId },
       });
     },
     [commitHostState, isHost]
@@ -948,8 +1259,26 @@ export default function App() {
     (force = false) => {
       if (!isHost || !roomRef.current) return;
       const current = roomRef.current;
+      const mode: GameMode = current.settings.mode ?? 'ffa';
+
+      if (mode === 'teams') {
+        const alphaCount = current.players.filter((p) => p.team === 'alpha').length;
+        const betaCount = current.players.filter((p) => p.team === 'beta').length;
+        if (alphaCount < 2 || betaCount < 2) return;
+      }
+
       const allLocked = current.players.every((p) => Boolean(p.colorHex));
       if (!force && !allLocked) return;
+
+      let chosenBossId: string | null = null;
+      if (mode === 'juggernaut' && current.players.length > 0) {
+        const candidate = current.players.find(
+          (p) => p.id === current.settings.bossPlayerId
+        );
+        chosenBossId =
+          candidate?.id ??
+          current.players[Math.floor(Math.random() * current.players.length)].id;
+      }
 
       const now = Date.now();
       hitHistoryRef.current.clear();
@@ -965,18 +1294,34 @@ export default function App() {
         lastSyncAt: now,
         lastHit: null,
         winnerId: null,
+        winningTeam: null,
+        alphaKills: 0,
+        betaKills: 0,
         endReason: undefined,
-        players: current.players.map((p) => ({
-          ...p,
-          hp: current.settings.maxHp,
-          maxHp: current.settings.maxHp,
-          alive: true,
-          respawnAt: null,
-          kills: 0,
-          deaths: 0,
-          shots: 0,
-          hits: 0,
-        })),
+        settings: {
+          ...current.settings,
+          bossPlayerId: chosenBossId,
+        },
+        players: current.players.map((p) => {
+          const isBoss = mode === 'juggernaut' && p.id === chosenBossId;
+          const maxHp = isBoss ? 300 : current.settings.maxHp;
+          return {
+            ...p,
+            hp: maxHp,
+            maxHp,
+            alive: true,
+            isBoss,
+            weapon: mode === 'sniper' ? 'sniper' : getEffectiveWeapon(p.weapon, mode),
+            respawnAt: null,
+            kills: 0,
+            deaths: 0,
+            shots: 0,
+            hits: 0,
+            crits: 0,
+            revengeKills: 0,
+            lastAttackerId: null,
+          };
+        }),
       };
 
       commitHostState(started, { type: 'MATCH_START', state: started });
@@ -986,36 +1331,30 @@ export default function App() {
     [commitHostState, isHost, navigateTo, startHostMatchTicker]
   );
 
+  // Track shots strictly locally so rapid SMG sprays never spam MQTT brokers
   const handleShotFired = useCallback(() => {
     const current = roomRef.current;
     if (!current) return;
-
-    if (isHost) {
-      const next: RoomState = {
-        ...current,
-        players: current.players.map((p) =>
-          p.id === selfId ? { ...p, shots: p.shots + 1 } : p
-        ),
-      };
-      roomRef.current = next;
-      setRoom(next);
-    } else {
-      clientSessionRef.current?.send({
-        type: 'SHOT_FIRED',
-        playerId: selfId,
-      });
-    }
-  }, [isHost, selfId]);
+    const next: RoomState = {
+      ...current,
+      players: current.players.map((p) =>
+        p.id === selfId ? { ...p, shots: p.shots + 1 } : p
+      ),
+    };
+    roomRef.current = next;
+    setRoom(next);
+  }, [selfId]);
 
   const handleHitClaim = useCallback(
-    (targetId: string, snapshotDataUrl?: string, shotId?: string) => {
+    (
+      targetId: string,
+      shotId?: string,
+      meta?: { weapon?: WeaponId; crit?: boolean }
+    ) => {
       const current = roomRef.current;
       if (!current) return;
 
-      const safeSnapshot = clampHitSnapshot(snapshotDataUrl);
-
       if (isHost) {
-        // Process Host's own shot through the exact same sequential authority rules
         const selfHandle: HostPeerHandle = { id: selfId, send: () => {} };
         handleHostIncomingMessage(
           selfId,
@@ -1025,7 +1364,8 @@ export default function App() {
             targetId,
             timestamp: Date.now(),
             shotId,
-            snapshotDataUrl: safeSnapshot,
+            weapon: meta?.weapon,
+            crit: meta?.crit,
           },
           selfHandle
         );
@@ -1036,7 +1376,8 @@ export default function App() {
           targetId,
           timestamp: Date.now(),
           shotId,
-          snapshotDataUrl: safeSnapshot,
+          weapon: meta?.weapon,
+          crit: meta?.crit,
         });
       }
     },
@@ -1141,18 +1482,25 @@ export default function App() {
       timeRemainingSec: current.settings.durationSec,
       lastHit: null,
       winnerId: null,
+      winningTeam: null,
+      alphaKills: 0,
+      betaKills: 0,
       endReason: undefined,
       players: current.players.map((p) => ({
         ...p,
         hp: current.settings.maxHp,
         maxHp: current.settings.maxHp,
         alive: true,
+        isBoss: false,
         respawnAt: null,
         ready: p.isHost,
         kills: 0,
         deaths: 0,
         shots: 0,
         hits: 0,
+        crits: 0,
+        revengeKills: 0,
+        lastAttackerId: null,
       })),
     };
 
@@ -1217,6 +1565,10 @@ export default function App() {
           selfQuality={selfQuality}
           onUpdateSettings={handleUpdateSettings}
           onSaveColor={handleSaveColor}
+          onSelectWeapon={handleSelectWeapon}
+          onSwapTeam={handleSwapTeam}
+          onAutoBalanceTeams={handleAutoBalanceTeams}
+          onSelectBoss={handleSelectBoss}
           onToggleReady={handleToggleReady}
           onStartMatch={handleStartMatch}
           onLeaveRoom={handleLeaveToHome}

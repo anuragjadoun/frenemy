@@ -220,13 +220,43 @@ export function circleIntersectsPolygon(
 }
 
 /**
- * Discards only extreme blown-out glare (V > 0.96 && S < 0.08)
+ * Discards blown-out glare (V > 0.94 && S < 0.10)
  * and near-pure black shadow (V < 0.08).
  */
 export function isValidShirtPixel(hsv: HSV): boolean {
   if (hsv.v < 0.08) return false;
-  if (hsv.v > 0.96 && hsv.s < 0.08) return false;
+  if (hsv.v > 0.94 && hsv.s < 0.1) return false;
   return true;
+}
+
+function hsvToChromaticity(hsv: HSV): { r: number; g: number } {
+  const c = hsv.s;
+  const x = c * (1 - Math.abs(((hsv.h / 60) % 2) - 1));
+  const m = 1 - c;
+  let r = m;
+  let g = m;
+  let b = m;
+  if (hsv.h < 60) {
+    r += c;
+    g += x;
+  } else if (hsv.h < 120) {
+    r += x;
+    g += c;
+  } else if (hsv.h < 180) {
+    g += c;
+    b += x;
+  } else if (hsv.h < 240) {
+    g += x;
+    b += c;
+  } else if (hsv.h < 300) {
+    r += x;
+    b += c;
+  } else {
+    r += c;
+    b += x;
+  }
+  const sum = r + g + b || 1;
+  return { r: r / sum, g: g / sum };
 }
 
 interface ColorCluster {
@@ -296,9 +326,10 @@ export function sampleLensTorsoQuad(
   lensCenterPx: Point2D,
   lensRadiusPx: number,
   candidates: PlayerState[],
-  strictness: DetectionStrictness
+  strictness: DetectionStrictness,
+  isDistantPass = false
 ): ColorMatchResult {
-  const innerNorm = scaleQuad(normalizedQuad, 0.88);
+  const innerNorm = scaleQuad(normalizedQuad, isDistantPass ? 0.74 : 0.88);
   const innerPx = innerNorm.map((p) => ({ x: p.x * width, y: p.y * height }));
 
   const minX = Math.max(0, Math.floor(Math.min(...innerPx.map((p) => p.x))));
@@ -307,10 +338,12 @@ export function sampleLensTorsoQuad(
   const maxY = Math.min(height - 1, Math.ceil(Math.max(...innerPx.map((p) => p.y))));
 
   const imgData = ctx.getImageData(0, 0, width, height).data;
-  const rSq = lensRadiusPx * lensRadiusPx;
+  // On Pass 2 distant targets, shrink color sample core to 60% of lens radius to block background bleed
+  const effectiveRadius = isDistantPass ? lensRadiusPx * 0.6 : lensRadiusPx;
+  const rSq = effectiveRadius * effectiveRadius;
   const boxW = Math.max(1, maxX - minX);
   const boxH = Math.max(1, maxY - minY);
-  const step = Math.max(1, Math.floor(Math.min(boxW, boxH) / 16));
+  const step = Math.max(1, Math.floor(Math.min(boxW, boxH) / (isDistantPass ? 12 : 16)));
 
   const intersectionSamples: RGB[] = [];
   const torsoSamples: RGB[] = [];
@@ -330,8 +363,9 @@ export function sampleLensTorsoQuad(
     }
   }
 
+  const minOverlap = isDistantPass ? 6 : 12;
   const chosenSamples =
-    intersectionSamples.length >= 12
+    intersectionSamples.length >= minOverlap
       ? intersectionSamples
       : torsoSamples.length > 0
         ? torsoSamples
@@ -348,35 +382,45 @@ export function sampleLensTorsoQuad(
   // Only inspect meaningful dominant clusters (>= 16% share, or top cluster)
   const significant = clusters.filter((c, i) => i === 0 || c.weight >= 0.16).slice(0, 3);
 
-  let bestPlayer: PlayerState | null = null;
-  let bestDistance = Infinity;
-  let bestCluster = significant[0] ?? clusters[0];
+  // Track best distance per candidate player across significant clusters
+  const bestByPlayer = new Map<string, { player: PlayerState; dist: number; cluster: ColorCluster }>();
 
   for (const cluster of significant) {
     for (const player of candidates) {
       if (!player.hsv) continue;
       const dist = colorDistance(cluster.hsv, player.hsv);
-      if (dist < bestDistance) {
-        bestDistance = dist;
-        bestPlayer = player;
-        bestCluster = cluster;
+      const existing = bestByPlayer.get(player.id);
+      if (!existing || dist < existing.dist) {
+        bestByPlayer.set(player.id, { player, dist, cluster });
       }
     }
   }
 
-  if (bestPlayer && bestDistance <= threshold) {
-    return {
-      matchedPlayer: bestPlayer,
-      distance: bestDistance,
-      sampledHex: bestCluster.hex,
-      sampledHsv: bestCluster.hsv,
-    };
+  const ranked = [...bestByPlayer.values()].sort((a, b) => a.dist - b.dist);
+  const top = ranked[0];
+  const second = ranked[1];
+
+  if (top && top.dist <= threshold) {
+    // When two candidates have close shirt colors, require a clear distance win margin
+    const closeTie =
+      second &&
+      second.dist <= threshold &&
+      second.dist - top.dist < 0.045 &&
+      top.dist > 0.24;
+    if (!closeTie) {
+      return {
+        matchedPlayer: top.player,
+        distance: top.dist,
+        sampledHex: top.cluster.hex,
+        sampledHsv: top.cluster.hsv,
+      };
+    }
   }
 
   const dom = clusters[0];
   return {
     matchedPlayer: null,
-    distance: bestDistance,
+    distance: top ? top.dist : Infinity,
     sampledHex: dom.hex,
     sampledHsv: dom.hsv,
   };
@@ -458,10 +502,14 @@ export function colorDistance(sample: HSV, target: HSV): number {
     return 0.8 + Math.abs(sample.s - target.s) * 0.72;
   }
 
+  // Lighting-resistant HSV + chromaticity ratio distance (minimizes brightness shift sensitivity)
   const hDiff = circularHueDistance(sample.h, target.h) / 180; // 0..1
   const sDiff = Math.abs(sample.s - target.s);
   const vDiff = Math.abs(sample.v - target.v);
-  return hDiff * 2.0 + sDiff * 0.45 + vDiff * 0.34;
+  const sc = hsvToChromaticity(sample);
+  const tc = hsvToChromaticity(target);
+  const chromaDiff = Math.hypot(sc.r - tc.r, sc.g - tc.g);
+  return hDiff * 1.65 + chromaDiff * 1.2 + sDiff * 0.32 + vDiff * 0.22;
 }
 
 export function getStrictnessThreshold(strictness: DetectionStrictness): number {

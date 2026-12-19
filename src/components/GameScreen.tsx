@@ -10,15 +10,16 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CapturedShotFrame, poseDetector } from '../lib/poseDetector';
 import { sound } from '../lib/sound';
+import { getEffectiveWeapon, getWeaponSpec } from '../lib/weapons';
 import {
   ConnectionQuality,
   DisputeAlert,
-  FIRE_COOLDOWN_MS,
+  GameMode,
   HitProof,
   LocalSettings,
-  MAG_SIZE,
-  RELOAD_DURATION_MS,
+  PlayerState,
   RoomState,
+  WeaponId,
 } from '../types';
 import { DamageOverlay } from './DamageOverlay';
 import { TacticalPistol, TacticalPistolHandle } from './TacticalPistol';
@@ -36,7 +37,11 @@ interface GameScreenProps {
   onDisputeHit: (hitId: string) => void;
   onResolveDispute: (hitId: string, undo: boolean) => void;
   onShotFired: () => void;
-  onHitClaim: (targetId: string, snapshotDataUrl?: string, shotId?: string) => void;
+  onHitClaim: (
+    targetId: string,
+    shotId?: string,
+    meta?: { weapon?: WeaponId; crit?: boolean }
+  ) => void;
   onEndMatch?: () => void;
   onLeave: () => void;
 }
@@ -69,9 +74,26 @@ type QueuedShot =
       shotId: string;
       strictness: NonNullable<RoomState>['settings']['strictness'];
       candidates: RoomState['players'];
+      matchMode: GameMode;
+      weapon: WeaponId;
     };
 
 const MAX_PENDING_SHOTS = 3;
+
+function isFriendlyTarget(
+  self: PlayerState | null,
+  target: PlayerState,
+  matchMode: GameMode
+): boolean {
+  if (!self) return false;
+  if (matchMode === 'teams') {
+    return Boolean(self.team && target.team && self.team === target.team);
+  }
+  if (matchMode === 'juggernaut') {
+    return !self.isBoss && !target.isBoss;
+  }
+  return false;
+}
 
 function formatTimer(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
@@ -117,6 +139,16 @@ export function GameScreen({
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [simpleMode, setSimpleMode] = useState(false);
+  const [zoomLevel, setZoomLevel] = useState<1 | 2 | 3>(1);
+  const [digitalZoom, setDigitalZoom] = useState<1 | 2 | 3>(1);
+  const hwZoomSupportedRef = useRef(false);
+  const hwZoomMinRef = useRef(1);
+  const hwZoomMaxRef = useRef(1);
+  const [isShortLandscape, setIsShortLandscape] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.innerWidth > window.innerHeight && window.innerHeight <= 540;
+  });
+  const [aimLock, setAimLock] = useState<'none' | 'enemy' | 'teammate'>('none');
 
   const pistolRef = useRef<TacticalPistolHandle | null>(null);
   const tickTopRef = useRef<SVGGElement | null>(null);
@@ -125,9 +157,11 @@ export function GameScreen({
   const tickRightRef = useRef<SVGGElement | null>(null);
   const captureRafRef = useRef<number | null>(null);
   const captureTimeoutRef = useRef<number | null>(null);
-  const [ammo, setAmmo] = useState(MAG_SIZE);
+  const sprayIntervalRef = useRef<number | null>(null);
+  const sprayingRef = useRef(false);
+  const [ammo, setAmmo] = useState(20);
   const [reloading, setReloading] = useState(false);
-  const ammoRef = useRef(MAG_SIZE);
+  const ammoRef = useRef(20);
   const reloadingRef = useRef(false);
 
   // Damage & Hit FX state
@@ -160,11 +194,63 @@ export function GameScreen({
     [room, selfId]
   );
 
+  const matchMode: GameMode =
+    mode === 'multiplayer' ? (room?.settings.mode ?? 'ffa') : 'ffa';
+  const effectiveWeapon: WeaponId = getEffectiveWeapon(
+    mode === 'multiplayer' ? me?.weapon : 'pistol',
+    matchMode
+  );
+  const weaponSpec = getWeaponSpec(
+    mode === 'multiplayer' ? me?.weapon : 'pistol',
+    matchMode
+  );
+  const reticleDiameterPx = isShortLandscape
+    ? weaponSpec.reticleLandscapePx
+    : weaponSpec.reticlePortraitPx;
+  const reticleSvgSizePx = Math.round((reticleDiameterPx / 88) * 140);
+
+  // Track short landscape orientation for dynamic reticle sizing
+  useEffect(() => {
+    const updateOrientation = () => {
+      setIsShortLandscape(
+        window.innerWidth > window.innerHeight && window.innerHeight <= 540
+      );
+    };
+    updateOrientation();
+    window.addEventListener('resize', updateOrientation);
+    window.addEventListener('orientationchange', updateOrientation);
+    return () => {
+      window.removeEventListener('resize', updateOrientation);
+      window.removeEventListener('orientationchange', updateOrientation);
+    };
+  }, []);
+
+  // Sync magazine capacity when weapon changes (e.g. entering Sniper mode)
+  useEffect(() => {
+    if (reloadTimerRef.current) {
+      window.clearTimeout(reloadTimerRef.current);
+      reloadTimerRef.current = null;
+    }
+    if (autoReloadTimerRef.current) {
+      window.clearTimeout(autoReloadTimerRef.current);
+      autoReloadTimerRef.current = null;
+    }
+    reloadingRef.current = false;
+    setReloading(false);
+    ammoRef.current = weaponSpec.magSize;
+    setAmmo(weaponSpec.magSize);
+  }, [weaponSpec.id, weaponSpec.magSize]);
+
   // Live refs so camera effect stays strictly mount-only and rapid shots never read stale state
   const modeRef = useRef(mode);
   const roomRef = useRef(room);
   const meRef = useRef(me);
   const selfIdRef = useRef(selfId);
+  const matchModeRef = useRef(matchMode);
+  const weaponRef = useRef(effectiveWeapon);
+  const weaponSpecRef = useRef(weaponSpec);
+  const digitalZoomRef = useRef(digitalZoom);
+  const reticleDiameterRef = useRef(reticleDiameterPx);
   const practiceViewRef = useRef(practiceView);
   const practiceTargetsRef = useRef(practiceTargets);
   const onShotFiredRef = useRef(onShotFired);
@@ -176,11 +262,30 @@ export function GameScreen({
     roomRef.current = room;
     meRef.current = me;
     selfIdRef.current = selfId;
+    matchModeRef.current = matchMode;
+    weaponRef.current = effectiveWeapon;
+    weaponSpecRef.current = weaponSpec;
+    digitalZoomRef.current = digitalZoom;
+    reticleDiameterRef.current = reticleDiameterPx;
     practiceViewRef.current = practiceView;
     practiceTargetsRef.current = practiceTargets;
     onShotFiredRef.current = onShotFired;
     onHitClaimRef.current = onHitClaim;
-  }, [mode, room, me, selfId, practiceView, practiceTargets, onShotFired, onHitClaim]);
+  }, [
+    mode,
+    room,
+    me,
+    selfId,
+    matchMode,
+    effectiveWeapon,
+    weaponSpec,
+    digitalZoom,
+    reticleDiameterPx,
+    practiceView,
+    practiceTargets,
+    onShotFired,
+    onHitClaim,
+  ]);
 
   const prevHpRef = useRef<number | null>(me?.hp ?? null);
 
@@ -329,6 +434,9 @@ export function GameScreen({
     }
     setTorchOn(false);
     setTorchSupported(false);
+    hwZoomSupportedRef.current = false;
+    setZoomLevel(1);
+    setDigitalZoom(1);
   }, []);
 
   // Camera lifecycle strictly keyed on [mode] with 150ms release delay & 800ms auto-heal watchdog
@@ -448,9 +556,25 @@ export function GameScreen({
             resumeVideoIfPaused();
           };
           if (typeof track.getCapabilities === 'function') {
-            const caps = track.getCapabilities() as { torch?: boolean };
+            const caps = track.getCapabilities() as {
+              torch?: boolean;
+              zoom?: { min?: number; max?: number };
+            };
             setTorchSupported(Boolean(caps.torch));
+            if (
+              caps.zoom &&
+              typeof caps.zoom.max === 'number' &&
+              caps.zoom.max > (caps.zoom.min ?? 1)
+            ) {
+              hwZoomSupportedRef.current = true;
+              hwZoomMinRef.current = caps.zoom.min ?? 1;
+              hwZoomMaxRef.current = caps.zoom.max;
+            } else {
+              hwZoomSupportedRef.current = false;
+            }
           }
+          setZoomLevel(1);
+          setDigitalZoom(1);
         }
 
         void poseDetector.ensureLoaded().then((st) => {
@@ -535,17 +659,43 @@ export function GameScreen({
       if (shakeTimerRef.current) window.clearTimeout(shakeTimerRef.current);
       if (captureRafRef.current !== null) window.cancelAnimationFrame(captureRafRef.current);
       if (captureTimeoutRef.current !== null) window.clearTimeout(captureTimeoutRef.current);
+      if (sprayIntervalRef.current !== null) {
+        window.clearInterval(sprayIntervalRef.current);
+        sprayIntervalRef.current = null;
+      }
+      sprayingRef.current = false;
     };
   }, [mode, stopCamera]);
 
   const handleManualRestoreCamera = useCallback(() => {
     reacquireCountRef.current = 0;
     setCameraNeedsTap(false);
+    setZoomLevel(1);
+    setDigitalZoom(1);
     const fn = startCameraRef.current;
     if (fn) {
       void fn(true);
     }
   }, []);
+
+  const cycleZoom = useCallback(async () => {
+    const next: 1 | 2 | 3 = zoomLevel === 1 ? 2 : zoomLevel === 2 ? 3 : 1;
+    setZoomLevel(next);
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (track && hwZoomSupportedRef.current) {
+      const clamped = Math.min(hwZoomMaxRef.current, Math.max(hwZoomMinRef.current, next));
+      try {
+        await track.applyConstraints({
+          advanced: [{ zoom: clamped } as unknown as MediaTrackConstraintSet],
+        });
+        setDigitalZoom(1);
+        return;
+      } catch {
+        hwZoomSupportedRef.current = false;
+      }
+    }
+    setDigitalZoom(next);
+  }, [zoomLevel]);
 
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0];
@@ -573,7 +723,13 @@ export function GameScreen({
   );
 
   const startReload = useCallback(() => {
-    if (reloadingRef.current || ammoRef.current >= MAG_SIZE) return;
+    const spec = weaponSpecRef.current;
+    if (reloadingRef.current || ammoRef.current >= spec.magSize) return;
+    if (sprayIntervalRef.current !== null) {
+      window.clearInterval(sprayIntervalRef.current);
+      sprayIntervalRef.current = null;
+    }
+    sprayingRef.current = false;
     try {
       sound.unlock();
     } catch {
@@ -582,18 +738,19 @@ export function GameScreen({
     reloadingRef.current = true;
     setReloading(true);
     try {
-      sound.playReload();
+      sound.playReload(weaponRef.current);
     } catch {
       // Ignore
     }
     if (reloadTimerRef.current) window.clearTimeout(reloadTimerRef.current);
     reloadTimerRef.current = window.setTimeout(() => {
-      ammoRef.current = MAG_SIZE;
+      const cap = weaponSpecRef.current.magSize;
+      ammoRef.current = cap;
       reloadingRef.current = false;
-      setAmmo(MAG_SIZE);
+      setAmmo(cap);
       setReloading(false);
       reloadTimerRef.current = null;
-    }, RELOAD_DURATION_MS);
+    }, spec.reloadMs);
   }, []);
 
   // Practice-mode helper to preview all progressive injury tiers easily
@@ -663,24 +820,46 @@ export function GameScreen({
           job.frame,
           job.candidates,
           job.strictness,
-          true
+          false
         );
         if (!mountedRef.current) break;
         setSimpleMode(result.usedFallback);
 
         if (result.hit && result.matchedPlayer) {
+          const selfPlayer = meRef.current;
+          if (isFriendlyTarget(selfPlayer, result.matchedPlayer, job.matchMode)) {
+            try {
+              sound.playMiss();
+            } catch {
+              // Ignore
+            }
+            setTransientReticle('miss', 'Teammate', 650);
+            continue;
+          }
+
+          const isCrit = Boolean(result.crit);
+          const isRevenge = Boolean(
+            job.matchMode !== 'sniper' &&
+              selfPlayer?.lastAttackerId &&
+              result.matchedPlayer.id === selfPlayer.lastAttackerId
+          );
+
           try {
-            sound.playHit();
+            if (isCrit) {
+              sound.playCrit();
+            } else {
+              sound.playHit();
+            }
           } catch {
             // Ignore
           }
           setImpactBurstSeq((s) => s + 1);
-          setTransientReticle('hit', 'HIT', 650);
-          onHitClaimRef.current(
-            result.matchedPlayer.id,
-            result.snapshotDataUrl,
-            job.shotId
-          );
+          const hitLabel = isCrit ? 'CRIT' : isRevenge ? 'REVENGE' : 'HIT';
+          setTransientReticle('hit', hitLabel, isCrit || isRevenge ? 900 : 650);
+          onHitClaimRef.current(result.matchedPlayer.id, job.shotId, {
+            weapon: job.weapon,
+            crit: isCrit,
+          });
         } else {
           try {
             sound.playMiss();
@@ -711,17 +890,31 @@ export function GameScreen({
     [drainShotQueue]
   );
 
+  const stopSpray = useCallback(() => {
+    sprayingRef.current = false;
+    if (sprayIntervalRef.current !== null) {
+      window.clearInterval(sprayIntervalRef.current);
+      sprayIntervalRef.current = null;
+    }
+  }, []);
+
   // Instant non-blocking zero-delay fire triggered strictly on onPointerDown
   const handleFire = useCallback(() => {
     const currentMode = modeRef.current;
     const currentMe = meRef.current;
-    if (currentMode === 'multiplayer' && (!currentMe || !currentMe.alive)) return;
+    if (currentMode === 'multiplayer' && (!currentMe || !currentMe.alive)) {
+      stopSpray();
+      return;
+    }
 
+    const spec = weaponSpecRef.current;
+    const activeWeapon = weaponRef.current;
     const now = Date.now();
-    if (now - lastFireAtRef.current < FIRE_COOLDOWN_MS) return;
+    if (now - lastFireAtRef.current < spec.cooldownMs) return;
 
     if (reloadingRef.current) return;
     if (ammoRef.current <= 0) {
+      stopSpray();
       try {
         sound.playEmpty();
       } catch {
@@ -733,14 +926,14 @@ export function GameScreen({
 
     // LINE 1: Fire gunshot audio immediately BEFORE any state updates, DOM work, or canvas work
     try {
-      sound.playShot();
+      sound.playShot(activeWeapon);
     } catch {
       // Ignore
     }
 
     lastFireAtRef.current = now;
 
-    // Trigger recoil, blowback slide, muzzle flame, smoke, brass shell, rim light & isolated shake via DOM refs ONLY
+    // Trigger recoil, blowback slide, muzzle flame, smoke, shell eject, rim light & isolated shake via DOM refs ONLY
     pistolRef.current?.triggerShot();
     triggerShake('shot');
 
@@ -769,6 +962,7 @@ export function GameScreen({
     }
 
     if (nextAmmo === 0) {
+      stopSpray();
       if (autoReloadTimerRef.current) window.clearTimeout(autoReloadTimerRef.current);
       autoReloadTimerRef.current = window.setTimeout(() => startReload(), 120);
     }
@@ -831,7 +1025,13 @@ export function GameScreen({
         if (!mountedRef.current) return;
 
         const video = videoRef.current;
-        const frame = video ? poseDetector.captureFrame(video) : null;
+        const frame = video
+          ? poseDetector.captureFrame(video, {
+              digitalZoom: digitalZoomRef.current,
+              reticleRadiusCssPx: reticleDiameterRef.current / 2,
+              includeRoi: true,
+            })
+          : null;
 
         if (modeRef.current === 'practice') {
           if (!video || !frame) {
@@ -858,6 +1058,7 @@ export function GameScreen({
           return;
         }
 
+        // Include ALL alive players (including teammates) so friendly hits cleanly show "Teammate"
         const candidates = currentRoom.players.filter(
           (p) => p.id !== selfIdRef.current && p.alive && Boolean(p.hsv)
         );
@@ -879,10 +1080,99 @@ export function GameScreen({
           shotId,
           strictness: currentRoom.settings.strictness,
           candidates,
+          matchMode: matchModeRef.current,
+          weapon: weaponRef.current,
         });
       }, 0);
     });
-  }, [enqueueShot, setTransientReticle, startReload, triggerShake]);
+  }, [enqueueShot, setTransientReticle, startReload, stopSpray, triggerShake]);
+
+  const startSpray = useCallback(() => {
+    handleFire();
+    if (!weaponSpecRef.current.autoFire) return;
+    if (sprayingRef.current) return;
+    sprayingRef.current = true;
+    if (sprayIntervalRef.current !== null) window.clearInterval(sprayIntervalRef.current);
+    sprayIntervalRef.current = window.setInterval(() => {
+      if (!sprayingRef.current || !mountedRef.current) {
+        stopSpray();
+        return;
+      }
+      if (reloadingRef.current || ammoRef.current <= 0) {
+        stopSpray();
+        return;
+      }
+      handleFire();
+    }, weaponSpecRef.current.cooldownMs);
+  }, [handleFire, stopSpray]);
+
+  // Safety stop for SMG hold-to-spray on blur / visibilitychange / death
+  useEffect(() => {
+    const onBlurOrHide = () => stopSpray();
+    window.addEventListener('blur', onBlurOrHide);
+    document.addEventListener('visibilitychange', onBlurOrHide);
+    return () => {
+      window.removeEventListener('blur', onBlurOrHide);
+      document.removeEventListener('visibilitychange', onBlurOrHide);
+      stopSpray();
+    };
+  }, [stopSpray]);
+
+  useEffect(() => {
+    if (mode === 'multiplayer' && (!me || !me.alive)) {
+      stopSpray();
+    }
+  }, [me, mode, stopSpray]);
+
+  // Passive live aim-lock (~3.5 fps when idle; auto-disables if slow on low-end phones)
+  useEffect(() => {
+    if (mode !== 'multiplayer' || cameraError) {
+      setAimLock('none');
+      return;
+    }
+
+    const id = window.setInterval(() => {
+      if (!mountedRef.current || document.visibilityState !== 'visible') return;
+      const currentMe = meRef.current;
+      const currentRoom = roomRef.current;
+      const video = videoRef.current;
+      if (
+        !currentMe ||
+        !currentMe.alive ||
+        !currentRoom ||
+        !video ||
+        video.readyState < 2 ||
+        sprayingRef.current ||
+        reloadingRef.current ||
+        Date.now() - lastFireAtRef.current < 240
+      ) {
+        return;
+      }
+
+      const targets = currentRoom.players.filter(
+        (p) => p.id !== selfIdRef.current && p.alive && Boolean(p.hsv)
+      );
+      if (targets.length === 0) {
+        setAimLock('none');
+        return;
+      }
+
+      const activeMode = matchModeRef.current;
+      const lock = poseDetector.probeAimLock(
+        video,
+        targets,
+        currentRoom.settings.strictness,
+        (target) => !isFriendlyTarget(currentMe, target, activeMode),
+        {
+          digitalZoom: digitalZoomRef.current,
+          reticleRadiusCssPx: reticleDiameterRef.current / 2,
+        }
+      );
+      setAimLock((prev) => (prev === lock ? prev : lock));
+    }, 280);
+
+    return () => window.clearInterval(id);
+  }, [cameraError, mode]);
 
   const sortedPlayers = useMemo(() => {
     if (!room) return [];
@@ -890,6 +1180,25 @@ export function GameScreen({
       (a, b) => b.kills - a.kills || b.hp - a.hp || b.hits - a.hits
     );
   }, [room]);
+
+  const teamScore = useMemo(() => {
+    if (!room || matchMode !== 'teams') return { alpha: 0, beta: 0 };
+    if (typeof room.alphaKills === 'number' && typeof room.betaKills === 'number') {
+      return { alpha: room.alphaKills, beta: room.betaKills };
+    }
+    let alpha = 0;
+    let beta = 0;
+    for (const p of room.players) {
+      if (p.team === 'alpha') alpha += p.kills;
+      if (p.team === 'beta') beta += p.kills;
+    }
+    return { alpha, beta };
+  }, [matchMode, room]);
+
+  const bossPlayer = useMemo(() => {
+    if (!room || matchMode !== 'juggernaut') return null;
+    return room.players.find((p) => p.isBoss) ?? null;
+  }, [matchMode, room]);
 
   const hpPercent =
     mode === 'multiplayer'
@@ -907,14 +1216,22 @@ export function GameScreen({
         ? 'bg-[#C8CBD2]'
         : 'bg-white';
 
+  const lowAmmoThreshold = Math.max(1, Math.floor(weaponSpec.magSize * 0.2));
+
   const fireShutter = (
     <button
       type="button"
       onPointerDown={(e) => {
         e.preventDefault();
         e.stopPropagation();
-        handleFire();
+        startSpray();
       }}
+      onPointerUp={(e) => {
+        e.preventDefault();
+        stopSpray();
+      }}
+      onPointerCancel={stopSpray}
+      onPointerLeave={stopSpray}
       disabled={mode === 'multiplayer' && (!me || !me.alive)}
       className="flex h-[78px] w-[78px] shrink-0 touch-none select-none items-center justify-center rounded-full border-[3px] border-[#C81E2B] bg-[#0D0D0F]/55 text-[11px] font-extrabold tracking-[0.16em] text-white uppercase transition-none active:scale-92 disabled:opacity-35 landscape-short:h-[70px] landscape-short:w-[70px]"
       aria-label="Fire"
@@ -925,13 +1242,27 @@ export function GameScreen({
     </button>
   );
 
+  const zoomButton = (
+    <button
+      type="button"
+      onPointerDown={(e) => {
+        e.preventDefault();
+        void cycleZoom();
+      }}
+      className="inline-flex min-h-[36px] min-w-[38px] touch-none select-none items-center justify-center border border-white/35 bg-[#0D0D0F]/45 px-2 font-mono text-[11px] font-bold tabular-nums text-white active:scale-95"
+      aria-label={`Zoom ${zoomLevel}x`}
+    >
+      {zoomLevel}x
+    </button>
+  );
+
   const ammoAndReload = (alignRight: boolean) => (
     <div
       className={`flex flex-col gap-2.5 ${
         alignRight ? 'items-end' : 'items-start'
       }`}
     >
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-2.5">
         {!alignRight && (
           <button
             type="button"
@@ -939,7 +1270,7 @@ export function GameScreen({
               e.preventDefault();
               startReload();
             }}
-            disabled={reloading || ammo >= MAG_SIZE}
+            disabled={reloading || ammo >= weaponSpec.magSize}
             className="inline-flex min-h-[40px] touch-none select-none items-center gap-1.5 text-[12px] font-bold tracking-[0.08em] text-white uppercase transition-none [text-shadow:0_1px_5px_rgba(0,0,0,0.9)] active:scale-95 disabled:opacity-50"
           >
             <RotateCw
@@ -949,6 +1280,8 @@ export function GameScreen({
             <span>{reloading ? 'Reloading' : 'Reload'}</span>
           </button>
         )}
+
+        {zoomButton}
 
         {torchSupported && (
           <button
@@ -972,7 +1305,7 @@ export function GameScreen({
               e.preventDefault();
               startReload();
             }}
-            disabled={reloading || ammo >= MAG_SIZE}
+            disabled={reloading || ammo >= weaponSpec.magSize}
             className="inline-flex min-h-[40px] touch-none select-none items-center gap-1.5 text-[12px] font-bold tracking-[0.08em] text-white uppercase transition-none [text-shadow:0_1px_5px_rgba(0,0,0,0.9)] active:scale-95 disabled:opacity-50"
           >
             <RotateCw
@@ -984,7 +1317,7 @@ export function GameScreen({
         )}
       </div>
 
-      {/* Compact numeric + slim progress bar for 20-round magazine (fits 360px cleanly) */}
+      {/* Compact numeric + slim progress bar sized for active weapon */}
       <div className="flex flex-col gap-1.5 [text-shadow:0_1px_5px_rgba(0,0,0,0.9)]">
         <div
           className={`flex items-baseline gap-1 font-mono tabular-nums ${
@@ -999,31 +1332,49 @@ export function GameScreen({
             {ammo}
           </span>
           <span className="text-[11px] font-semibold leading-none text-white/60">
-            / {MAG_SIZE}
+            / {weaponSpec.magSize}
+          </span>
+          <span className="ml-1.5 text-[10px] font-bold tracking-[0.08em] text-white/65 uppercase">
+            {weaponSpec.label}
           </span>
         </div>
         <div className="h-[3px] w-24 overflow-hidden bg-white/25">
           <div
             className={`h-full transition-all duration-100 ${
-              ammo <= 4 ? 'bg-[#C81E2B]' : 'bg-white'
+              ammo <= lowAmmoThreshold ? 'bg-[#C81E2B]' : 'bg-white'
             }`}
-            style={{ width: `${Math.max(0, Math.min(100, (ammo / MAG_SIZE) * 100))}%` }}
+            style={{
+              width: `${Math.max(0, Math.min(100, (ammo / weaponSpec.magSize) * 100))}%`,
+            }}
           />
         </div>
       </div>
     </div>
   );
 
+  const ringStroke =
+    reticle.kind === 'hit' || aimLock === 'enemy'
+      ? '#C81E2B'
+      : aimLock === 'teammate'
+        ? 'rgba(255,255,255,0.42)'
+        : 'rgba(255,255,255,0.92)';
+
   return (
     <div className="match-lock fixed inset-0 z-0 h-[100dvh] w-full max-w-full bg-[#000] text-white select-none">
-      {/* z-0: Direct-sibling live <video> — NEVER wrapped in shake/transform/filter/overflow ancestors */}
-      <video
-        ref={videoRef}
-        autoPlay
-        playsInline
-        muted
-        className="pointer-events-none fixed inset-0 z-0 h-full w-full object-cover"
-      />
+      {/* z-0: Isolated non-transformed wrapper with overflow-hidden; digital CSS zoom applies strictly to <video> only when HW zoom is unavailable */}
+      <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden bg-black">
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          style={{
+            transform: digitalZoom > 1 ? `scale(${digitalZoom})` : undefined,
+            transformOrigin: 'center center',
+          }}
+          className="pointer-events-none h-full w-full object-cover"
+        />
+      </div>
 
       {/* Camera error fallback (only shown if permission blocked / unavailable) */}
       {cameraError && (
@@ -1091,12 +1442,13 @@ export function GameScreen({
           </div>
         )}
 
-        {/* Center Precision Lens Reticle (88px portrait / ~72px short landscape — DOM-ref bloom, zero lag) */}
+        {/* Center Precision Lens Reticle (weapon/orientation-sized — DOM-ref bloom, zero lag) */}
         <div className="pointer-events-none fixed top-1/2 left-1/2 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center bg-transparent">
           <svg
             viewBox="0 0 140 140"
             fill="none"
-            className="h-[140px] w-[140px] overflow-visible landscape-short:h-[115px] landscape-short:w-[115px]"
+            style={{ width: `${reticleSvgSizePx}px`, height: `${reticleSvgSizePx}px` }}
+            className="overflow-visible"
             aria-hidden="true"
           >
             {/* Outer ring dark halo + foreground */}
@@ -1105,8 +1457,8 @@ export function GameScreen({
               cx="70"
               cy="70"
               r="44"
-              stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.92)'}
-              strokeWidth={reticle.kind === 'hit' ? '2.25' : '1.75'}
+              stroke={ringStroke}
+              strokeWidth={reticle.kind === 'hit' || aimLock === 'enemy' ? '2.25' : '1.75'}
             />
 
             {/* Top tick */}
@@ -1139,7 +1491,7 @@ export function GameScreen({
               cx="70"
               cy="70"
               r="2"
-              fill={reticle.kind === 'hit' ? '#C81E2B' : '#FFFFFF'}
+              fill={reticle.kind === 'hit' || aimLock === 'enemy' ? '#C81E2B' : '#FFFFFF'}
             />
           </svg>
 
@@ -1157,8 +1509,8 @@ export function GameScreen({
           )}
         </div>
 
-        {/* Realistic First-Person Tactical Pistol & Muzzle Fire System (DOM-ref triggered) */}
-        <TacticalPistol ref={pistolRef} />
+        {/* Realistic First-Person Weapon & Muzzle Fire System (DOM-ref triggered) */}
+        <TacticalPistol ref={pistolRef} weapon={effectiveWeapon} />
       </div>
 
       {/* Reconnecting text banner */}
@@ -1197,6 +1549,20 @@ export function GameScreen({
             {room && room.settings.durationSec > 0 && (
               <span className="shrink-0 font-mono text-[13px] font-semibold tabular-nums text-white/95">
                 {formatTimer(displayTimeSec)}
+              </span>
+            )}
+
+            {matchMode === 'teams' && (
+              <span className="shrink-0 font-mono text-[12px] font-bold tabular-nums text-white">
+                A {teamScore.alpha}
+                <span className="mx-1 text-white/50">·</span>
+                <span className="text-[#FF8C94]">B {teamScore.beta}</span>
+              </span>
+            )}
+
+            {matchMode === 'juggernaut' && bossPlayer && (
+              <span className="shrink-0 font-mono text-[11px] font-bold tracking-[0.06em] tabular-nums text-[#FF8C94] uppercase">
+                Boss {bossPlayer.hp}
               </span>
             )}
           </div>
@@ -1387,6 +1753,8 @@ export function GameScreen({
           <div className="min-w-0 flex-1">
             <p className="text-[12px] font-bold text-[#C81E2B]">
               Hit by {activeHitProof.attackerName}
+              {activeHitProof.crit ? ' · CRIT' : ''}
+              {activeHitProof.revenge ? ' · REVENGE' : ''}
             </p>
             <p className="font-mono text-[11px] tabular-nums text-[#5D6068]">
               -{activeHitProof.damage} HP · {activeHitProof.newHp} left
@@ -1475,6 +1843,20 @@ export function GameScreen({
                     >
                       {p.nickname}
                     </span>
+                    {matchMode === 'teams' && p.team && (
+                      <span
+                        className={`shrink-0 text-[10px] font-bold tracking-[0.08em] uppercase ${
+                          p.team === 'beta' ? 'text-[#C81E2B]' : 'text-[#0D0D0F]'
+                        }`}
+                      >
+                        {p.team === 'beta' ? 'B' : 'A'}
+                      </span>
+                    )}
+                    {matchMode === 'juggernaut' && p.isBoss && (
+                      <span className="shrink-0 text-[10px] font-bold tracking-[0.08em] text-[#C81E2B] uppercase">
+                        Boss
+                      </span>
+                    )}
                   </div>
                   <div className="flex shrink-0 items-center gap-4 font-mono text-[12px] tabular-nums text-[#5D6068]">
                     <span>{p.kills} KO</span>

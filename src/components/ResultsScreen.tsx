@@ -24,7 +24,60 @@ export function ResultsScreen({
     );
   }, [room.players]);
 
+  const mode = room.settings.mode ?? 'ffa';
   const winner = rankedPlayers[0] ?? null;
+
+  const teamStats = useMemo(() => {
+    let alpha = room.alphaKills ?? 0;
+    let beta = room.betaKills ?? 0;
+    if (alpha === 0 && beta === 0) {
+      for (const p of room.players) {
+        if (p.team === 'alpha') alpha += p.kills;
+        if (p.team === 'beta') beta += p.kills;
+      }
+    }
+    return { alpha, beta };
+  }, [room.alphaKills, room.betaKills, room.players]);
+
+  const bestAccId = useMemo(() => {
+    let bestId: string | null = null;
+    let bestVal = -1;
+    for (const p of room.players) {
+      if (p.shots < 1) continue;
+      const acc = p.hits / p.shots;
+      if (acc > bestVal) {
+        bestVal = acc;
+        bestId = p.id;
+      }
+    }
+    return bestVal > 0 ? bestId : null;
+  }, [room.players]);
+
+  const topCritsId = useMemo(() => {
+    let bestId: string | null = null;
+    let bestVal = 0;
+    for (const p of room.players) {
+      const c = p.crits ?? 0;
+      if (c > bestVal) {
+        bestVal = c;
+        bestId = p.id;
+      }
+    }
+    return bestId;
+  }, [room.players]);
+
+  const topRevengeId = useMemo(() => {
+    let bestId: string | null = null;
+    let bestVal = 0;
+    for (const p of room.players) {
+      const rv = p.revengeKills ?? 0;
+      if (rv > bestVal) {
+        bestVal = rv;
+        bestId = p.id;
+      }
+    }
+    return bestId;
+  }, [room.players]);
 
   return (
     <div className="safe-top safe-bottom safe-x flex min-h-[100dvh] w-full max-w-full flex-col overflow-x-hidden bg-[#FAFAFB] text-[#0D0D0F]">
@@ -36,23 +89,77 @@ export function ResultsScreen({
       </header>
 
       <main className="mx-auto flex w-full max-w-md min-w-0 flex-1 flex-col justify-center gap-8 px-5 py-8">
-        {/* Pure Editorial Winner Spotlight */}
-        {winner && (
+        {/* Mode-aware Editorial Winner Spotlight */}
+        {mode === 'teams' ? (
           <div className="w-full min-w-0 border-b border-[#E5E6EA] pb-7">
             <p className="text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase">
-              Winner
+              Teams Result
             </p>
-            <h1 className="mt-1.5 break-words text-[2.25rem] font-extrabold leading-[1.06] tracking-[-0.035em] text-[#0D0D0F]">
-              {winner.nickname}
+            <h1
+              className={`mt-1.5 break-words text-[2.25rem] font-extrabold leading-[1.06] tracking-[-0.035em] ${
+                room.winningTeam === 'beta' ? 'text-[#C81E2B]' : 'text-[#0D0D0F]'
+              }`}
+            >
+              {room.winningTeam === 'alpha'
+                ? 'Alpha Wins'
+                : room.winningTeam === 'beta'
+                  ? 'Beta Wins'
+                  : 'Draw'}
             </h1>
-            <div className="mt-3 flex flex-wrap items-center gap-3 text-[13px] text-[#5D6068]">
-              <span className="font-mono font-semibold text-[#0D0D0F] tabular-nums">
-                {winner.kills} {winner.kills === 1 ? 'elimination' : 'eliminations'}
+            <div className="mt-3 flex flex-wrap items-center gap-3 font-mono text-[13px] tabular-nums">
+              <span className="font-semibold text-[#0D0D0F]">
+                Alpha {teamStats.alpha}
               </span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">{winner.hp} HP left</span>
+              <span className="text-[#8B8E96]" aria-hidden="true">
+                ·
+              </span>
+              <span className="font-semibold text-[#C81E2B]">
+                Beta {teamStats.beta}
+              </span>
             </div>
           </div>
+        ) : mode === 'juggernaut' ? (
+          <div className="w-full min-w-0 border-b border-[#E5E6EA] pb-7">
+            <p className="text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase">
+              Juggernaut Result
+            </p>
+            <h1
+              className={`mt-1.5 break-words text-[2.25rem] font-extrabold leading-[1.06] tracking-[-0.035em] ${
+                room.winningTeam === 'boss' ? 'text-[#C81E2B]' : 'text-[#0D0D0F]'
+              }`}
+            >
+              {room.winningTeam === 'boss' ? 'BOSS Wins' : 'Hunters Win'}
+            </h1>
+            {winner && (
+              <div className="mt-3 flex flex-wrap items-center gap-3 text-[13px] text-[#5D6068]">
+                <span className="font-semibold text-[#0D0D0F]">
+                  Top: {winner.nickname}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">
+                  {winner.kills} {winner.kills === 1 ? 'elimination' : 'eliminations'}
+                </span>
+              </div>
+            )}
+          </div>
+        ) : (
+          winner && (
+            <div className="w-full min-w-0 border-b border-[#E5E6EA] pb-7">
+              <p className="text-[11px] font-semibold tracking-[0.12em] text-[#5D6068] uppercase">
+                Winner
+              </p>
+              <h1 className="mt-1.5 break-words text-[2.25rem] font-extrabold leading-[1.06] tracking-[-0.035em] text-[#0D0D0F]">
+                {winner.nickname}
+              </h1>
+              <div className="mt-3 flex flex-wrap items-center gap-3 text-[13px] text-[#5D6068]">
+                <span className="font-mono font-semibold text-[#0D0D0F] tabular-nums">
+                  {winner.kills} {winner.kills === 1 ? 'elimination' : 'eliminations'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">{winner.hp} HP left</span>
+              </div>
+            </div>
+          )
         )}
 
         {/* Editorial Leaderboard Table */}
@@ -74,6 +181,10 @@ export function ResultsScreen({
                   ? Math.round((player.hits / player.shots) * 100)
                   : 0;
               const isMe = player.id === selfId;
+              const tags: string[] = [];
+              if (player.id === bestAccId) tags.push('Best Acc');
+              if (player.id === topCritsId) tags.push('Crits');
+              if (player.id === topRevengeId) tags.push('Revenge');
 
               return (
                 <div
@@ -89,14 +200,37 @@ export function ResultsScreen({
                       style={{ backgroundColor: player.colorHex ?? '#D4D4D8' }}
                       aria-hidden="true"
                     />
-                    <span className="min-w-0 flex-1 truncate font-semibold text-[#0D0D0F]">
-                      {player.nickname}
-                      {isMe && (
-                        <span className="ml-1 font-normal text-[#5D6068]">
-                          (you)
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-semibold text-[#0D0D0F]">
+                          {player.nickname}
+                          {isMe && (
+                            <span className="ml-1 font-normal text-[#5D6068]">
+                              (you)
+                            </span>
+                          )}
                         </span>
+                        {mode === 'teams' && player.team && (
+                          <span
+                            className={`shrink-0 text-[10px] font-bold uppercase ${
+                              player.team === 'beta' ? 'text-[#C81E2B]' : 'text-[#0D0D0F]'
+                            }`}
+                          >
+                            {player.team === 'beta' ? 'B' : 'A'}
+                          </span>
+                        )}
+                        {mode === 'juggernaut' && player.isBoss && (
+                          <span className="shrink-0 text-[10px] font-bold text-[#C81E2B] uppercase">
+                            BOSS
+                          </span>
+                        )}
+                      </div>
+                      {tags.length > 0 && (
+                        <p className="mt-0.5 text-[10px] font-semibold tracking-[0.06em] text-[#5D6068] uppercase">
+                          {tags.join(' · ')}
+                        </p>
                       )}
-                    </span>
+                    </div>
                   </div>
 
                   <div className="grid w-36 shrink-0 grid-cols-4 text-right font-mono text-[12px] tabular-nums sm:w-44">

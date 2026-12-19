@@ -2,6 +2,7 @@ import mqtt, { type MqttClient } from 'mqtt';
 import {
   ClientToHostMessage,
   ConnectionQuality,
+  DeltaPacket,
   HostToClientMessage,
   MAX_PLAYERS,
 } from '../types';
@@ -576,6 +577,19 @@ export class AimHostSession {
     this.publishToAll(message);
   }
 
+  /**
+   * Publishes an ultra-compact single-pass JSON delta packet (<= ~120 bytes)
+   * with qos: 0, retain: false — zero full state overhead during active combat.
+   */
+  broadcastDelta(packet: DeltaPacket): void {
+    if (this.destroyed || !this.client || !this.allTopic) return;
+    try {
+      this.client.publish(this.allTopic, JSON.stringify(packet), PUBLISH_OPTS);
+    } catch {
+      // Ignore transient publish errors
+    }
+  }
+
   getActivePeerCount(): number {
     return this.boundPlayers.size;
   }
@@ -620,6 +634,7 @@ export interface ClientCallbacks {
   onQuality: (quality: ConnectionQuality) => void;
   onConnected: (isRejoin: boolean) => void;
   onMessage: (msg: HostToClientMessage) => void;
+  onDelta?: (packet: DeltaPacket) => void;
   onFailed: (friendlyMessage: string, refCode?: string) => void;
 }
 
@@ -771,20 +786,32 @@ export class AimClientSession {
       if (this.destroyed || this.client !== client) return;
       if (topic !== this.allTopic) return;
 
-      let parsed: Partial<HostToClientMessage> & {
+      let parsed: (Partial<HostToClientMessage> & {
         senderId?: string;
         toPlayerId?: string;
-      };
+        t?: string;
+      }) | null;
       try {
         parsed = JSON.parse(bytesToString(payload)) as Partial<HostToClientMessage> & {
           senderId?: string;
           toPlayerId?: string;
+          t?: string;
         };
       } catch {
         return;
       }
 
-      if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') {
+      if (!parsed || typeof parsed !== 'object') {
+        return;
+      }
+
+      // Fast path for ultra-compact combat delta packets (t:'h' | t:'tm')
+      if (parsed.t === 'h' || parsed.t === 'tm') {
+        this.callbacks.onDelta?.(parsed as unknown as DeltaPacket);
+        return;
+      }
+
+      if (typeof parsed.type !== 'string') {
         return;
       }
 

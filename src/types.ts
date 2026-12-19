@@ -14,6 +14,12 @@ export type DetectionStrictness = 'strict' | 'normal' | 'forgiving';
 
 export type MatchDurationOption = 60 | 180 | 300 | 0; // 0 = Unlimited
 
+export type GameMode = 'ffa' | 'teams' | 'juggernaut' | 'sniper';
+
+export type TeamId = 'alpha' | 'beta';
+
+export type WeaponId = 'pistol' | 'smg' | 'shotgun' | 'sniper';
+
 export interface HSV {
   h: number; // 0..360
   s: number; // 0..1
@@ -44,6 +50,12 @@ export interface PlayerState {
   shots: number;
   hits: number;
   lastSeenAt: number;
+  team?: TeamId | null;
+  isBoss?: boolean;
+  weapon?: WeaponId;
+  crits?: number;
+  revengeKills?: number;
+  lastAttackerId?: string | null;
 }
 
 export interface MatchSettings {
@@ -53,6 +65,8 @@ export interface MatchSettings {
   respawnEnabled: boolean;
   respawnDelaySec: number;
   strictness: DetectionStrictness;
+  mode?: GameMode;
+  bossPlayerId?: string | null;
 }
 
 export interface HitProof {
@@ -66,6 +80,8 @@ export interface HitProof {
   timestamp: number;
   snapshotDataUrl?: string;
   disputed?: boolean;
+  crit?: boolean;
+  revenge?: boolean;
 }
 
 export interface RoomState {
@@ -73,12 +89,15 @@ export interface RoomState {
   phase: MatchPhase;
   settings: MatchSettings;
   players: PlayerState[];
-  timeRemainingSec: number; // synced on state change + every 5s
+  timeRemainingSec: number; // synced on state change + every 5s anchor
   matchStartedAt: number | null;
   lastSyncAt: number;
   lastHit: HitProof | null;
   winnerId: string | null;
   endReason?: 'time' | 'elimination' | 'host_ended';
+  winningTeam?: TeamId | 'hunters' | 'boss' | null;
+  alphaKills?: number;
+  betaKills?: number;
 }
 
 export interface DisputeAlert {
@@ -118,6 +137,8 @@ export const DEFAULT_MATCH_SETTINGS: MatchSettings = {
   respawnEnabled: false,
   respawnDelaySec: 5,
   strictness: 'normal',
+  mode: 'ffa',
+  bossPlayerId: null,
 };
 
 export const DEFAULT_LOCAL_SETTINGS: LocalSettings = {
@@ -169,6 +190,8 @@ export interface MsgUpdatePlayer {
   nickname?: string;
   colorHex?: string | null;
   hsv?: HSV | null;
+  team?: TeamId | null;
+  weapon?: WeaponId;
 }
 
 export interface MsgHitClaim {
@@ -178,6 +201,8 @@ export interface MsgHitClaim {
   timestamp: number;
   shotId?: string;
   snapshotDataUrl?: string;
+  weapon?: WeaponId;
+  crit?: boolean;
 }
 
 export interface MsgShotFired {
@@ -277,3 +302,26 @@ export type HostToClientMessage =
   | MsgMatchEnd
   | MsgHostClosing
   | MsgPong;
+
+// ---------------------------------------------------------------------------
+// Ultra-Compact Active Combat Delta Packets (<= ~120 bytes over MQTT QoS 0)
+// ---------------------------------------------------------------------------
+
+export interface DeltaHitPacket {
+  t: 'h';
+  s: string; // shotId / hitId
+  f: string; // attackerId
+  v: string; // targetId
+  d: number; // damage dealt
+  c: 0 | 1; // crit / headshot
+  rv: 0 | 1; // revenge bonus
+  hp: number; // target newHp
+  ko: 0 | 1; // knocked out
+}
+
+export interface DeltaTimerPacket {
+  t: 'tm';
+  rem: number; // seconds left
+}
+
+export type DeltaPacket = DeltaHitPacket | DeltaTimerPacket;
