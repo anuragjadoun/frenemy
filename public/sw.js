@@ -1,4 +1,4 @@
-const CACHE_NAME = 'frenemy-shell-v2';
+const CACHE_NAME = 'frenemy-shell-v3';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -37,20 +37,23 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Strictly ignore cross-origin traffic (PeerJS, STUN/TURN, MediaPipe WASM, models, fonts)
+  // Strictly ignore cross-origin traffic (Ably, PeerJS, STUN/TURN, MediaPipe WASM, models, fonts)
   if (url.origin !== self.location.origin) return;
 
   // Strictly bypass API routes (always network-only, never cached)
   if (url.pathname.startsWith('/api/')) return;
 
-  // Network-First for HTML navigations so updates & ?room=CODE invite links always stay fresh
+  // Network-First (no-store) for HTML navigations so fresh deploys load right away
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: 'no-store' })
         .then((response) => {
           if (response && response.ok) {
             const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('/', copy)).catch(() => {});
+            caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put('/', copy))
+              .catch(() => {});
           }
           return response;
         })
@@ -59,7 +62,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-While-Revalidate for same-origin static assets
+  // Stale-While-Revalidate for same-origin hashed/static shell assets
   const isStaticAsset =
     url.pathname.startsWith('/assets/') ||
     url.pathname.startsWith('/icons/') ||

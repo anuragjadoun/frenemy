@@ -1,3 +1,4 @@
+import Ably from 'ably';
 import Peer, { DataConnection, PeerOptions } from 'peerjs';
 import {
   AdvancedNetworkConfig,
@@ -7,13 +8,38 @@ import {
 } from '../types';
 import { loadNetworkConfig } from './storage';
 
-/**
- * Room Code & Peer ID Helpers
- * ----------------------------
- * Generates unambiguous 4-character room codes excluding O, 0, I, 1.
- * Host peer IDs are always lowercased as `frenemy-game-${code}` so case
- * mismatches never cause "Room Not Found" errors.
- */
+// ---------------------------------------------------------------------------
+// Connection Mode & Public Types
+// ---------------------------------------------------------------------------
+
+export type ConnectionMode = 'relay' | 'direct' | 'offline';
+
+export interface HostPeerHandle {
+  id: string;
+  conn?: DataConnection;
+  send: (msg: HostToClientMessage) => void;
+}
+
+interface RelayEnvelope<T> {
+  senderId: string;
+  targetId?: string;
+  excludeId?: string;
+  payload: T;
+}
+
+export const MAX_HIT_SNAPSHOT_BYTES = 18 * 1024;
+
+export function clampHitSnapshot(snapshotDataUrl?: string): string | undefined {
+  if (!snapshotDataUrl) return undefined;
+  return snapshotDataUrl.length <= MAX_HIT_SNAPSHOT_BYTES
+    ? snapshotDataUrl
+    : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Room Code & Channel Naming Helpers
+// ---------------------------------------------------------------------------
+
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 export function generateRoomCode(): string {
@@ -41,27 +67,202 @@ export function sanitizeRoomCode(input: string): string {
 }
 
 export function toHostPeerId(roomCode: string): string {
-  const normalized = sanitizeRoomCode(roomCode);
-  return `frenemy-game-${normalized.toLowerCase()}`;
+  return `frenemy-game-${sanitizeRoomCode(roomCode).toLowerCase()}`;
 }
 
-/**
- * ICE & Signaling Server Configuration
- * ------------------------------------
- * Fetches optional relay settings from `/api/ice` (2.5s timeout) so deployed
- * builds automatically work across Jio/Airtel/Wi-Fi/Hotspot without database
- * storage. Falls back silently to Google's public STUN servers when unavailable
- * (e.g. local or preview environments).
- *
- * Manual overrides saved in Settings -> "Advanced Network" are still honored.
- */
+export function toRelayChannelName(roomCode: string): string {
+  return `frenemy:${sanitizeRoomCode(roomCode).toLowerCase()}`;
+}
+
+// ---------------------------------------------------------------------------
+// Singleton Ably WSS Relay Pre-Warm Engine (Zero-DB, Port 443)
+// ---------------------------------------------------------------------------
+
+const TOKEN_FETCH_TIMEOUT_MS = 2500;
+const RELAY_JOIN_TIMEOUT_MS = 6000;
+const RELAY_JOIN_RESEND_MS = 1200;
+const DIRECT_TIMEOUT_MS = 7000;
+const HEARTBEAT_INTERVAL_MS = 3500;
+
+let ablyClient: Ably.Realtime | null = null;
+let ablyClientId: string | null = null;
+let initialTokenRequest: Ably.TokenRequest | null = null;
+let prewarmPromise: Promise<ConnectionMode> | null = null;
+let currentMode: ConnectionMode = 'offline';
+let modeProbed = false;
+const modeListeners = new Set<(mode: ConnectionMode) => void>();
+
+function setConnectionMode(next: ConnectionMode): void {
+  if (currentMode === next && modeProbed) return;
+  currentMode = next;
+  modeProbed = true;
+  modeListeners.forEach((listener) => listener(next));
+}
+
+export function getConnectionMode(): ConnectionMode {
+  return currentMode;
+}
+
+export function subscribeConnectionMode(
+  listener: (mode: ConnectionMode) => void
+): () => void {
+  modeListeners.add(listener);
+  if (modeProbed) listener(currentMode);
+  return () => {
+    modeListeners.delete(listener);
+  };
+}
+
+function isValidTokenRequest(value: unknown): value is Ably.TokenRequest {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.keyName === 'string' &&
+    candidate.keyName.length > 0 &&
+    typeof candidate.mac === 'string' &&
+    candidate.mac.length > 0
+  );
+}
+
+async function fetchAblyTokenRequest(
+  clientId: string,
+  timeoutMs = TOKEN_FETCH_TIMEOUT_MS
+): Promise<Ably.TokenRequest | null> {
+  if (typeof fetch !== 'function') return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(
+      `/api/ably-token?clientId=${encodeURIComponent(clientId)}`,
+      {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+      }
+    );
+    if (!res.ok) return null;
+
+    const contentType = res.headers.get('content-type') ?? '';
+    if (!contentType.toLowerCase().includes('application/json')) return null;
+
+    const data = (await res.json()) as unknown;
+    if (
+      data &&
+      typeof data === 'object' &&
+      (data as { configured?: unknown }).configured === false
+    ) {
+      return null;
+    }
+
+    return isValidTokenRequest(data) ? data : null;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function ensureAblyConnected(client: Ably.Realtime): void {
+  const state = client.connection.state;
+  if (
+    state === 'disconnected' ||
+    state === 'suspended' ||
+    state === 'closed' ||
+    state === 'failed'
+  ) {
+    try {
+      client.connection.connect();
+    } catch {
+      // Ignore transient wakeup errors
+    }
+  }
+}
+
+export async function prewarmNetwork(playerId: string): Promise<ConnectionMode> {
+  if (
+    ablyClient &&
+    ablyClientId === playerId &&
+    currentMode === 'relay'
+  ) {
+    ensureAblyConnected(ablyClient);
+    return 'relay';
+  }
+
+  if (prewarmPromise) return prewarmPromise;
+
+  prewarmPromise = (async () => {
+    const tokenReq = await fetchAblyTokenRequest(playerId);
+
+    if (tokenReq) {
+      initialTokenRequest = tokenReq;
+      ablyClientId = playerId;
+
+      if (ablyClient) {
+        try {
+          ablyClient.close();
+        } catch {
+          // Ignore
+        }
+      }
+
+      ablyClient = new Ably.Realtime({
+        clientId: playerId,
+        echoMessages: false,
+        authCallback: (_tokenParams, callback) => {
+          if (initialTokenRequest) {
+            const cached = initialTokenRequest;
+            initialTokenRequest = null;
+            callback(null, cached);
+            return;
+          }
+          void fetchAblyTokenRequest(playerId).then((fresh) => {
+            if (fresh) {
+              callback(null, fresh);
+            } else {
+              callback('Relay token unavailable', null);
+            }
+          });
+        },
+      });
+
+      setConnectionMode('relay');
+      return 'relay';
+    }
+
+    const fallbackMode: ConnectionMode =
+      typeof navigator !== 'undefined' && navigator.onLine === false
+        ? 'offline'
+        : 'direct';
+    setConnectionMode(fallbackMode);
+    return fallbackMode;
+  })();
+
+  try {
+    return await prewarmPromise;
+  } finally {
+    prewarmPromise = null;
+  }
+}
+
+function getWarmAblyClient(playerId: string): Ably.Realtime | null {
+  if (ablyClient && ablyClientId === playerId && currentMode === 'relay') {
+    ensureAblyConnected(ablyClient);
+    return ablyClient;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Direct Fallback ICE & PeerJS Configuration (Preview / Same-Wi-Fi Only)
+// ---------------------------------------------------------------------------
+
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
 ];
 
-const ICE_FETCH_TIMEOUT_MS = 2500;
 const VALID_ICE_URL_RE = /^(?:turns?|stuns?):/i;
 
 function isValidIceServerEntry(entry: unknown): entry is RTCIceServer {
@@ -78,13 +279,8 @@ function isValidIceServerEntry(entry: unknown): entry is RTCIceServer {
   return false;
 }
 
-export async function fetchIceServers(
-  timeoutMs = ICE_FETCH_TIMEOUT_MS
-): Promise<RTCIceServer[]> {
-  if (typeof fetch !== 'function') {
-    return [...DEFAULT_ICE_SERVERS];
-  }
-
+export async function fetchIceServers(timeoutMs = 2000): Promise<RTCIceServer[]> {
+  if (typeof fetch !== 'function') return [...DEFAULT_ICE_SERVERS];
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
@@ -95,21 +291,15 @@ export async function fetchIceServers(
       signal: controller.signal,
     });
     if (!res.ok) return [...DEFAULT_ICE_SERVERS];
-
     const contentType = res.headers.get('content-type') ?? '';
     if (!contentType.toLowerCase().includes('application/json')) {
       return [...DEFAULT_ICE_SERVERS];
     }
-
     const data = (await res.json()) as { iceServers?: unknown };
-    if (!Array.isArray(data?.iceServers)) {
-      return [...DEFAULT_ICE_SERVERS];
-    }
-
+    if (!Array.isArray(data?.iceServers)) return [...DEFAULT_ICE_SERVERS];
     const valid = data.iceServers.filter(isValidIceServerEntry);
     return valid.length > 0 ? valid : [...DEFAULT_ICE_SERVERS];
   } catch {
-    // Preview environments without /api/ice silently use default STUN servers
     return [...DEFAULT_ICE_SERVERS];
   } finally {
     window.clearTimeout(timer);
@@ -124,16 +314,14 @@ export function buildPeerOptions(
   const manualRelayRaw = cfg.relayUrl.trim();
 
   let iceServers: RTCIceServer[];
-
   if (manualRelayRaw.length > 0) {
-    // Honor manual relay override saved in Settings -> Advanced Network
     iceServers = [...DEFAULT_ICE_SERVERS];
-    const parsedManualUrls = manualRelayRaw
+    const parsedUrls = manualRelayRaw
       .split(',')
       .map((u) => u.trim())
       .filter((u) => u.length > 0);
     const turnServer: RTCIceServer = {
-      urls: parsedManualUrls.length === 1 ? parsedManualUrls[0] : parsedManualUrls,
+      urls: parsedUrls.length === 1 ? parsedUrls[0] : parsedUrls,
     };
     if (cfg.relayUsername.trim().length > 0) {
       turnServer.username = cfg.relayUsername.trim();
@@ -143,7 +331,7 @@ export function buildPeerOptions(
     }
     iceServers.push(turnServer);
   } else if (fetchedIceServers && fetchedIceServers.length > 0) {
-    iceServers = fetchedIceServers.map((server) => ({ ...server }));
+    iceServers = fetchedIceServers.map((s) => ({ ...s }));
   } else {
     iceServers = [...DEFAULT_ICE_SERVERS];
   }
@@ -173,11 +361,10 @@ export function buildPeerOptions(
   return options;
 }
 
-/**
- * Wake Lock Helper (Safe on all browsers)
- * ---------------------------------------
- * Prevents the Host or player screen from dimming/sleeping during Lobby and Match.
- */
+// ---------------------------------------------------------------------------
+// Wake Lock Helper (Safe on all browsers)
+// ---------------------------------------------------------------------------
+
 interface WakeLockSentinelLike {
   released?: boolean;
   release: () => Promise<void>;
@@ -226,204 +413,206 @@ export class WakeLockGuard {
   }
 }
 
-/**
- * Message Protocol Summary (strictly defined in src/types.ts)
- * -----------------------------------------------------------
- * Client -> Host:
- *   JOIN, REJOIN, UPDATE_PLAYER, HIT_CLAIM, SHOT_FIRED, DISPUTE_HIT, LEAVE, PING
- * Host -> Client(s):
- *   JOIN_ACCEPTED, JOIN_REJECTED, STATE_SYNC, HIT_CONFIRMED, HIT_UNDONE,
- *   MATCH_START, MATCH_END, HOST_CLOSING, PONG
- */
-
 // ---------------------------------------------------------------------------
-// Shared ICE Monitor & Error Reference Helpers
-// ---------------------------------------------------------------------------
-
-const HOST_RECONNECT_DELAYS_MS = [1000, 2000, 3500, 5000, 8000];
-const SIGNALING_OPEN_TIMEOUT_MS = 10000;
-const ICE_CHECKING_TIMEOUT_MS = 10000;
-const ICE_FAILED_GRACE_MS = 2000;
-
-function mapPeerErrorToRef(errType?: string): string {
-  switch (errType) {
-    case 'peer-unavailable':
-      return 'peer-unavailable';
-    case 'unavailable-id':
-      return 'unavailable-id';
-    case 'network':
-      return 'network-blocked';
-    case 'server-error':
-    case 'socket-error':
-    case 'socket-closed':
-      return 'server-error';
-    case 'disconnected':
-      return 'disconnected';
-    case 'browser-incompatible':
-    case 'webrtc':
-      return 'webrtc-unsupported';
-    default:
-      return errType ? errType : 'connection-error';
-  }
-}
-
-function getDataConnPeerConnection(conn: DataConnection): RTCPeerConnection | null {
-  const pc = (conn as unknown as { peerConnection?: RTCPeerConnection | null })
-    .peerConnection;
-  return pc && typeof pc.addEventListener === 'function' ? pc : null;
-}
-
-interface IceMonitorHandle {
-  stop: () => void;
-}
-
-function monitorIceConnection(
-  conn: DataConnection,
-  onStuckOrFailed: (refCode: string) => void
-): IceMonitorHandle {
-  let stopped = false;
-  let checkingTimer: number | null = null;
-  let failedTimer: number | null = null;
-  let attachRetryTimer: number | null = null;
-  let attachedPc: RTCPeerConnection | null = null;
-  let attemptedRestart = false;
-
-  const clearTimers = () => {
-    if (checkingTimer !== null) {
-      window.clearTimeout(checkingTimer);
-      checkingTimer = null;
-    }
-    if (failedTimer !== null) {
-      window.clearTimeout(failedTimer);
-      failedTimer = null;
-    }
-    if (attachRetryTimer !== null) {
-      window.clearTimeout(attachRetryTimer);
-      attachRetryTimer = null;
-    }
-  };
-
-  const handleStateChange = () => {
-    if (stopped || !attachedPc) return;
-    const state = attachedPc.iceConnectionState;
-
-    if (state === 'connected' || state === 'completed') {
-      if (checkingTimer !== null) {
-        window.clearTimeout(checkingTimer);
-        checkingTimer = null;
-      }
-      if (failedTimer !== null) {
-        window.clearTimeout(failedTimer);
-        failedTimer = null;
-      }
-      return;
-    }
-
-    if (state === 'checking') {
-      if (checkingTimer === null) {
-        checkingTimer = window.setTimeout(() => {
-          checkingTimer = null;
-          if (stopped || !attachedPc) return;
-          if (attachedPc.iceConnectionState === 'checking' && !conn.open) {
-            onStuckOrFailed('ice-failed');
-          }
-        }, ICE_CHECKING_TIMEOUT_MS);
-      }
-      return;
-    }
-
-    if (state === 'failed') {
-      if (checkingTimer !== null) {
-        window.clearTimeout(checkingTimer);
-        checkingTimer = null;
-      }
-      if (!attemptedRestart && typeof attachedPc.restartIce === 'function') {
-        attemptedRestart = true;
-        try {
-          attachedPc.restartIce();
-        } catch {
-          // Ignore and fall through to retry timer
-        }
-      }
-      if (failedTimer === null) {
-        failedTimer = window.setTimeout(() => {
-          failedTimer = null;
-          if (stopped || !attachedPc) return;
-          if (attachedPc.iceConnectionState === 'failed') {
-            onStuckOrFailed('ice-failed');
-          }
-        }, ICE_FAILED_GRACE_MS);
-      }
-    }
-  };
-
-  const tryAttach = (attempt = 0) => {
-    if (stopped) return;
-    const pc = getDataConnPeerConnection(conn);
-    if (pc) {
-      attachedPc = pc;
-      pc.addEventListener('iceconnectionstatechange', handleStateChange);
-      handleStateChange();
-      return;
-    }
-    if (attempt < 6) {
-      attachRetryTimer = window.setTimeout(() => tryAttach(attempt + 1), 250);
-    }
-  };
-
-  tryAttach();
-
-  return {
-    stop: () => {
-      if (stopped) return;
-      stopped = true;
-      clearTimers();
-      if (attachedPc) {
-        attachedPc.removeEventListener('iceconnectionstatechange', handleStateChange);
-        attachedPc = null;
-      }
-    },
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Host Session Manager (Star Topology Authority)
+// Host Session Manager (Relay Primary + Fast Direct Fallback)
 // ---------------------------------------------------------------------------
 
 export interface HostCallbacks {
-  onReady: (roomCode: string) => void;
+  onReady: (roomCode: string, mode: ConnectionMode) => void;
   onError: (friendlyMessage: string, retryable?: boolean, refCode?: string) => void;
-  onMessage: (playerId: string | null, msg: ClientToHostMessage, conn: DataConnection) => void;
-  onConnectionClosed: (playerId: string | null, connId: string) => void;
+  onMessage: (
+    playerId: string | null,
+    msg: ClientToHostMessage,
+    handle: HostPeerHandle
+  ) => void;
+  onConnectionClosed: (playerId: string | null, handleId: string) => void;
 }
 
 export class AimHostSession {
-  private peer: Peer | null = null;
-  private connections = new Map<string, DataConnection>(); // conn.connectionId -> conn
-  private iceMonitors = new Map<string, IceMonitorHandle>(); // conn.connectionId -> monitor
-  private connToPlayer = new Map<string, string>(); // conn.connectionId -> playerId
-  private playerToConn = new Map<string, DataConnection>(); // playerId -> active conn
   private roomCode: string;
+  private hostId: string;
+  private hostName: string;
   private callbacks: HostCallbacks;
   private destroyed = false;
   private hasOpenedOnce = false;
-  private reconnectTimer: number | null = null;
-  private reconnectAttempt = 0;
+  private transportMode: ConnectionMode = 'offline';
   private openTimeoutTimer: number | null = null;
 
-  constructor(roomCode: string, callbacks: HostCallbacks) {
+  // Relay (Ably) state
+  private relayClient: Ably.Realtime | null = null;
+  private relayChannel: Ably.RealtimeChannel | null = null;
+  private relayMsgHandler: ((msg: Ably.Message) => void) | null = null;
+  private relayLeaveHandler: ((msg: Ably.PresenceMessage) => void) | null = null;
+  private relayConnectedHandler: (() => void) | null = null;
+
+  // Direct fallback (PeerJS) state
+  private peer: Peer | null = null;
+  private connections = new Map<string, DataConnection>();
+  private connToPlayer = new Map<string, string>();
+  private playerToHandle = new Map<string, HostPeerHandle>();
+
+  constructor(
+    roomCode: string,
+    callbacks: HostCallbacks,
+    hostId = 'host',
+    hostName = 'Host'
+  ) {
     this.roomCode = sanitizeRoomCode(roomCode);
     this.callbacks = callbacks;
+    this.hostId = hostId;
+    this.hostName = hostName.trim() || 'Host';
   }
 
   start(): void {
     if (this.destroyed) return;
     window.addEventListener('online', this.handleOnlineOrVisible);
     document.addEventListener('visibilitychange', this.handleOnlineOrVisible);
-    void this.initPeer();
+    void this.bootstrap();
   }
 
-  private async initPeer(): Promise<void> {
+  private async bootstrap(): Promise<void> {
+    if (this.destroyed) return;
+    const mode = await prewarmNetwork(this.hostId);
+    if (this.destroyed) return;
+
+    this.transportMode = mode;
+    if (mode === 'relay') {
+      await this.startRelayHost();
+    } else {
+      await this.startDirectHost();
+    }
+  }
+
+  private async startRelayHost(): Promise<void> {
+    const client = getWarmAblyClient(this.hostId);
+    if (!client) {
+      this.transportMode = 'direct';
+      await this.startDirectHost();
+      return;
+    }
+
+    this.relayClient = client;
+    const channel = client.channels.get(toRelayChannelName(this.roomCode));
+    this.relayChannel = channel;
+
+    this.clearOpenTimeout();
+    this.openTimeoutTimer = window.setTimeout(() => {
+      if (this.destroyed || this.hasOpenedOnce) return;
+      this.callbacks.onError(
+        'Could not open the room right now. Check your internet and try again.',
+        true,
+        'host-timeout'
+      );
+    }, RELAY_JOIN_TIMEOUT_MS);
+
+    const onMessage = (ablyMsg: Ably.Message) => {
+      if (this.destroyed) return;
+      const env = ablyMsg.data as RelayEnvelope<ClientToHostMessage> | undefined;
+      if (!env || typeof env !== 'object' || !env.payload) return;
+      // Strict self-echo guard
+      if (env.senderId === this.hostId) return;
+
+      const msg = env.payload;
+      if (typeof msg !== 'object' || typeof msg.type !== 'string') return;
+
+      const handle: HostPeerHandle = {
+        id: env.senderId,
+        send: (reply) => this.publishHostMessage(reply, env.senderId),
+      };
+
+      const rawType = msg.type as string;
+      if (msg.type === 'PING' || rawType === 'HOST_PING') {
+        const sentAt =
+          'sentAt' in msg && typeof msg.sentAt === 'number'
+            ? msg.sentAt
+            : Date.now();
+        handle.send({
+          type: 'PONG',
+          sentAt,
+          serverTime: Date.now(),
+        });
+      }
+
+      if (msg.type === 'PING') {
+        this.callbacks.onMessage(env.senderId, msg, handle);
+      } else if (rawType !== 'HOST_PING') {
+        this.callbacks.onMessage(env.senderId, msg, handle);
+      }
+    };
+
+    const onPresenceLeave = (member: Ably.PresenceMessage) => {
+      if (this.destroyed) return;
+      const leftId = member.clientId;
+      if (!leftId || leftId === this.hostId) return;
+      this.playerToHandle.delete(leftId);
+      this.callbacks.onConnectionClosed(leftId, leftId);
+    };
+
+    const onReconnected = () => {
+      if (this.destroyed || !this.relayChannel) return;
+      void this.enterHostPresence();
+    };
+
+    this.relayMsgHandler = onMessage;
+    this.relayLeaveHandler = onPresenceLeave;
+    this.relayConnectedHandler = onReconnected;
+
+    client.connection.on('connected', onReconnected);
+
+    try {
+      await channel.subscribe('c2h', onMessage);
+      await channel.presence.subscribe('leave', onPresenceLeave);
+      await this.enterHostPresence();
+      if (this.destroyed) return;
+
+      this.clearOpenTimeout();
+      if (!this.hasOpenedOnce) {
+        this.hasOpenedOnce = true;
+        this.callbacks.onReady(this.roomCode, 'relay');
+      }
+    } catch {
+      this.clearOpenTimeout();
+      if (!this.destroyed) {
+        this.callbacks.onError(
+          'Could not open the room right now. Check your internet and try again.',
+          true,
+          'relay-error'
+        );
+      }
+    }
+  }
+
+  private async enterHostPresence(): Promise<void> {
+    if (!this.relayChannel || this.destroyed) return;
+    try {
+      await this.relayChannel.presence.enter({
+        role: 'host',
+        name: this.hostName,
+        playerId: this.hostId,
+      });
+    } catch {
+      // Retry quietly on next reconnect/visibility wakeup
+    }
+  }
+
+  private publishHostMessage(
+    payload: HostToClientMessage,
+    targetId?: string,
+    excludeId?: string
+  ): void {
+    if (this.destroyed || !this.relayChannel) return;
+    const envelope: RelayEnvelope<HostToClientMessage> = {
+      senderId: this.hostId,
+      targetId,
+      excludeId,
+      payload,
+    };
+    void this.relayChannel.publish('h2c', envelope).catch(() => {
+      // Ignore transient publish errors
+    });
+  }
+
+  private async startDirectHost(): Promise<void> {
     if (this.destroyed) return;
     const fetchedIce = await fetchIceServers();
     if (this.destroyed) return;
@@ -434,7 +623,7 @@ export class AimHostSession {
       this.peer = new Peer(peerId, buildPeerOptions(undefined, fetchedIce));
     } catch {
       this.callbacks.onError(
-        'Could not open the room right now. Please try again in a moment.',
+        'Could not open the room right now. Please try again.',
         true,
         'peer-init-failed'
       );
@@ -449,19 +638,14 @@ export class AimHostSession {
         true,
         'signaling-timeout'
       );
-    }, SIGNALING_OPEN_TIMEOUT_MS);
+    }, DIRECT_TIMEOUT_MS);
 
     this.peer.on('open', () => {
       if (this.destroyed) return;
       this.clearOpenTimeout();
-      this.reconnectAttempt = 0;
-      if (this.reconnectTimer !== null) {
-        window.clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = null;
-      }
       if (!this.hasOpenedOnce) {
         this.hasOpenedOnce = true;
-        this.callbacks.onReady(this.roomCode);
+        this.callbacks.onReady(this.roomCode, 'direct');
       }
     });
 
@@ -470,108 +654,52 @@ export class AimHostSession {
         conn.close();
         return;
       }
-      this.attachConnection(conn);
+      this.attachDirectConnection(conn);
     });
 
     this.peer.on('disconnected', () => {
       if (this.destroyed || !this.peer || this.peer.destroyed) return;
-      this.scheduleHostReconnect();
+      try {
+        this.peer.reconnect();
+      } catch {
+        // Ignore
+      }
     });
 
     this.peer.on('error', (err: { type?: string }) => {
       if (this.destroyed) return;
-      const refCode = mapPeerErrorToRef(err.type);
       if (err.type === 'unavailable-id') {
         this.clearOpenTimeout();
         this.callbacks.onError(
           'That room code is already in use. Creating a fresh one...',
           true,
-          refCode
+          'unavailable-id'
         );
-      } else if (err.type === 'network' || err.type === 'server-error') {
-        this.callbacks.onError(
-          'Network hiccup while keeping the room open. Check your internet connection.',
-          true,
-          refCode
-        );
-      } else if (err.type === 'socket-error' || err.type === 'socket-closed') {
-        this.scheduleHostReconnect();
       } else {
+        this.clearOpenTimeout();
         this.callbacks.onError(
-          'Could not connect the room. Try switching Wi-Fi or mobile hotspot.',
+          'Could not connect the room. Try the same Wi-Fi or mobile hotspot.',
           true,
-          refCode
+          err.type === 'network' ? 'network-blocked' : err.type || 'direct-error'
         );
       }
     });
   }
 
-  private handleOnlineOrVisible = (): void => {
-    if (this.destroyed) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      return;
-    }
-    this.reconnectNowIfDisconnected();
-  };
-
-  private reconnectNowIfDisconnected(): void {
-    if (this.destroyed || !this.peer || this.peer.destroyed) return;
-    if (!this.peer.disconnected) return;
-
-    this.reconnectAttempt = 0;
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    try {
-      this.peer.reconnect();
-    } catch {
-      this.scheduleHostReconnect();
-    }
-  }
-
-  private scheduleHostReconnect(): void {
-    if (this.destroyed || !this.peer || this.peer.destroyed) return;
-    if (this.reconnectTimer !== null) return;
-
-    const delayIdx = Math.min(
-      this.reconnectAttempt,
-      HOST_RECONNECT_DELAYS_MS.length - 1
-    );
-    const delay = HOST_RECONNECT_DELAYS_MS[delayIdx];
-    this.reconnectAttempt += 1;
-
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null;
-      if (
-        this.destroyed ||
-        !this.peer ||
-        this.peer.destroyed ||
-        !this.peer.disconnected
-      ) {
-        return;
-      }
-      try {
-        this.peer.reconnect();
-      } catch {
-        // Re-schedule if reconnect throws while radio is waking up
-        this.scheduleHostReconnect();
-      }
-    }, delay);
-  }
-
-  private attachConnection(conn: DataConnection): void {
+  private attachDirectConnection(conn: DataConnection): void {
     this.connections.set(conn.connectionId, conn);
 
-    const monitor = monitorIceConnection(conn, () => {
-      if (this.destroyed) return;
-      try {
-        conn.close();
-      } catch {
-        // Ignore
-      }
-    });
-    this.iceMonitors.set(conn.connectionId, monitor);
+    const handle: HostPeerHandle = {
+      id: conn.connectionId,
+      conn,
+      send: (reply) => {
+        try {
+          if (conn.open) conn.send(reply);
+        } catch {
+          // Ignore closed channel write errors
+        }
+      },
+    };
 
     conn.on('data', (raw) => {
       if (this.destroyed) return;
@@ -579,7 +707,7 @@ export class AimHostSession {
       if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
 
       if (msg.type === 'PING') {
-        this.sendToConn(conn, {
+        handle.send({
           type: 'PONG',
           sentAt: msg.sentAt,
           serverTime: Date.now(),
@@ -587,20 +715,15 @@ export class AimHostSession {
       }
 
       const knownPlayerId = this.connToPlayer.get(conn.connectionId) ?? null;
-      this.callbacks.onMessage(knownPlayerId, msg, conn);
+      this.callbacks.onMessage(knownPlayerId, msg, handle);
     });
 
     const handleClose = () => {
-      const existingMonitor = this.iceMonitors.get(conn.connectionId);
-      if (existingMonitor) {
-        existingMonitor.stop();
-        this.iceMonitors.delete(conn.connectionId);
-      }
       const pid = this.connToPlayer.get(conn.connectionId) ?? null;
       this.connections.delete(conn.connectionId);
       this.connToPlayer.delete(conn.connectionId);
-      if (pid && this.playerToConn.get(pid)?.connectionId === conn.connectionId) {
-        this.playerToConn.delete(pid);
+      if (pid && this.playerToHandle.get(pid)?.id === conn.connectionId) {
+        this.playerToHandle.delete(pid);
       }
       if (!this.destroyed) {
         this.callbacks.onConnectionClosed(pid, conn.connectionId);
@@ -611,46 +734,65 @@ export class AimHostSession {
     conn.on('error', handleClose);
   }
 
-  bindPlayer(playerId: string, conn: DataConnection): void {
-    // If an older connection exists for the same playerId (e.g. after signal drop), replace it cleanly
-    const prev = this.playerToConn.get(playerId);
-    if (prev && prev.connectionId !== conn.connectionId) {
-      const oldMonitor = this.iceMonitors.get(prev.connectionId);
-      if (oldMonitor) {
-        oldMonitor.stop();
-        this.iceMonitors.delete(prev.connectionId);
-      }
-      this.connToPlayer.delete(prev.connectionId);
-      this.connections.delete(prev.connectionId);
+  private handleOnlineOrVisible = (): void => {
+    if (this.destroyed) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
+
+    if (this.transportMode === 'relay' && this.relayClient) {
+      ensureAblyConnected(this.relayClient);
+      void this.enterHostPresence();
+      return;
+    }
+
+    if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
       try {
-        prev.close();
+        this.peer.reconnect();
       } catch {
         // Ignore
       }
     }
-    this.connToPlayer.set(conn.connectionId, playerId);
-    this.playerToConn.set(playerId, conn);
+  };
+
+  bindPlayer(playerId: string, handle: HostPeerHandle): void {
+    const prev = this.playerToHandle.get(playerId);
+    if (prev && prev.id !== handle.id && prev.conn) {
+      this.connToPlayer.delete(prev.id);
+      this.connections.delete(prev.id);
+      try {
+        prev.conn.close();
+      } catch {
+        // Ignore
+      }
+    }
+    if (handle.conn) {
+      this.connToPlayer.set(handle.id, playerId);
+    }
+    this.playerToHandle.set(playerId, handle);
   }
 
-  sendToConn(conn: DataConnection, message: HostToClientMessage): void {
-    try {
-      if (conn.open) {
-        conn.send(message);
-      }
-    } catch {
-      // Ignore closed channel write errors
-    }
+  sendToConn(handle: HostPeerHandle, message: HostToClientMessage): void {
+    handle.send(message);
   }
 
   sendToPlayer(playerId: string, message: HostToClientMessage): void {
-    const conn = this.playerToConn.get(playerId);
-    if (conn) this.sendToConn(conn, message);
+    if (this.transportMode === 'relay') {
+      this.publishHostMessage(message, playerId);
+      return;
+    }
+    const handle = this.playerToHandle.get(playerId);
+    if (handle) handle.send(message);
   }
 
   broadcast(message: HostToClientMessage, excludePlayerId?: string): void {
-    for (const [playerId, conn] of this.playerToConn.entries()) {
+    if (this.transportMode === 'relay') {
+      this.publishHostMessage(message, undefined, excludePlayerId);
+      return;
+    }
+    for (const [playerId, handle] of this.playerToHandle.entries()) {
       if (excludePlayerId && playerId === excludePlayerId) continue;
-      this.sendToConn(conn, message);
+      handle.send(message);
     }
   }
 
@@ -663,24 +805,41 @@ export class AimHostSession {
 
   destroy(notifyClients = true): void {
     if (this.destroyed) return;
+
     if (notifyClients) {
       this.broadcast({
         type: 'HOST_CLOSING',
         message: 'The host ended the room.',
       });
     }
+
     this.destroyed = true;
     window.removeEventListener('online', this.handleOnlineOrVisible);
     document.removeEventListener('visibilitychange', this.handleOnlineOrVisible);
     this.clearOpenTimeout();
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
+
+    if (this.relayChannel) {
+      const ch = this.relayChannel;
+      this.relayChannel = null;
+      if (this.relayMsgHandler) {
+        ch.unsubscribe('c2h', this.relayMsgHandler);
+        this.relayMsgHandler = null;
+      }
+      if (this.relayLeaveHandler) {
+        ch.presence.unsubscribe('leave', this.relayLeaveHandler);
+        this.relayLeaveHandler = null;
+      }
+      void ch.presence.leave().catch(() => {}).finally(() => {
+        void ch.detach().catch(() => {});
+      });
     }
-    for (const monitor of this.iceMonitors.values()) {
-      monitor.stop();
+
+    if (this.relayClient && this.relayConnectedHandler) {
+      this.relayClient.connection.off('connected', this.relayConnectedHandler);
+      this.relayConnectedHandler = null;
     }
-    this.iceMonitors.clear();
+    this.relayClient = null;
+
     for (const conn of this.connections.values()) {
       try {
         conn.close();
@@ -690,7 +849,8 @@ export class AimHostSession {
     }
     this.connections.clear();
     this.connToPlayer.clear();
-    this.playerToConn.clear();
+    this.playerToHandle.clear();
+
     if (this.peer) {
       try {
         this.peer.destroy();
@@ -703,16 +863,11 @@ export class AimHostSession {
 }
 
 // ---------------------------------------------------------------------------
-// Client Session Manager (with Retry Backoff, Heartbeat & Auto-Rejoin)
+// Client Session Manager (Instant Relay Join, Zero Counting + Fast Fallback)
 // ---------------------------------------------------------------------------
 
-const RETRY_DELAYS_MS = [1000, 1500, 2500, 3500];
-const CLIENT_RECONNECT_DELAYS_MS = [1000, 2000, 3500, 5000];
-const HEARTBEAT_INTERVAL_MS = 3000;
-const CONNECTION_TIMEOUT_MS = 11000;
-
 export interface ClientCallbacks {
-  onStatus: (status: string, attempt?: number, maxAttempts?: number) => void;
+  onStatus: (status: string) => void;
   onQuality: (quality: ConnectionQuality) => void;
   onConnected: (isRejoin: boolean) => void;
   onMessage: (msg: HostToClientMessage) => void;
@@ -720,25 +875,31 @@ export interface ClientCallbacks {
 }
 
 export class AimClientSession {
-  private peer: Peer | null = null;
-  private conn: DataConnection | null = null;
-  private iceMonitor: IceMonitorHandle | null = null;
   private roomCode: string;
+  private playerId: string;
   private callbacks: ClientCallbacks;
   private destroyed = false;
+  private transportMode: ConnectionMode = 'offline';
   private hasJoinedOnce = false;
-  private retryCount = 0;
-  private peerReconnectAttempt = 0;
-  private retryTimer: number | null = null;
-  private peerReconnectTimer: number | null = null;
-  private signalingTimeoutTimer: number | null = null;
-  private openTimeoutTimer: number | null = null;
+  private joinResolved = false;
+  private lastSentJoinPayload: ClientToHostMessage | null = null;
+
+  // Timers
+  private joinTimeoutTimer: number | null = null;
+  private joinResendTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private lastPongAt = 0;
   private awaitingPong = false;
-  private playerId: string;
-  private isConnectingAttempt = false;
-  private lastErrorRef = 'connection-timeout';
+
+  // Relay (Ably) state
+  private relayClient: Ably.Realtime | null = null;
+  private relayChannel: Ably.RealtimeChannel | null = null;
+  private relayMsgHandler: ((msg: Ably.Message) => void) | null = null;
+
+  // Direct fallback (PeerJS) state
+  private peer: Peer | null = null;
+  private conn: DataConnection | null = null;
+  private directTimeoutTimer: number | null = null;
 
   constructor(roomCode: string, playerId: string, callbacks: ClientCallbacks) {
     this.roomCode = sanitizeRoomCode(roomCode);
@@ -750,230 +911,46 @@ export class AimClientSession {
     if (this.destroyed) return;
     window.addEventListener('online', this.handleOnlineOrVisible);
     document.addEventListener('visibilitychange', this.handleOnlineOrVisible);
-    void this.initPeerAndConnect(false);
+    this.callbacks.onStatus('Joining room...');
+    void this.bootstrap();
   }
 
-  private handleOnlineOrVisible = (): void => {
+  private async bootstrap(): Promise<void> {
     if (this.destroyed) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      return;
-    }
-
-    if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
-      this.peerReconnectAttempt = 0;
-      if (this.peerReconnectTimer !== null) {
-        window.clearTimeout(this.peerReconnectTimer);
-        this.peerReconnectTimer = null;
-      }
-      try {
-        this.peer.reconnect();
-      } catch {
-        // Ignore
-      }
-    }
-
-    if (!this.hasJoinedOnce) return;
-
-    if (this.conn && this.conn.open) {
-      // Send an immediate heartbeat check when returning from background
-      this.send({ type: 'PING', playerId: this.playerId, sentAt: Date.now() });
-      return;
-    }
-
-    this.callbacks.onQuality('reconnecting');
-    this.callbacks.onStatus('Reconnecting to room...');
-    this.retryCount = 0;
-    this.isConnectingAttempt = false;
-    this.connectToHost(true);
-  };
-
-  private async initPeerAndConnect(isRejoin: boolean): Promise<void> {
-    if (this.destroyed) return;
-    this.cleanupPeer();
-
-    const fetchedIce = await fetchIceServers();
+    const mode = await prewarmNetwork(this.playerId);
     if (this.destroyed) return;
 
-    try {
-      this.peer = new Peer(buildPeerOptions(undefined, fetchedIce));
-    } catch {
-      this.lastErrorRef = 'peer-init-failed';
-      this.scheduleRetry(
-        isRejoin,
-        'Could not start connection. Check your internet and try again.'
-      );
-      return;
-    }
-
-    this.clearSignalingTimeout();
-    this.signalingTimeoutTimer = window.setTimeout(() => {
-      if (this.destroyed || !this.peer || this.peer.open) return;
-      this.lastErrorRef = 'signaling-timeout';
-      this.isConnectingAttempt = false;
-      this.cleanupPeer();
-      this.scheduleRetry(
-        isRejoin,
-        'Room server took too long to respond. Check your internet and try again.'
-      );
-    }, SIGNALING_OPEN_TIMEOUT_MS);
-
-    this.peer.on('open', () => {
-      if (this.destroyed) return;
-      this.clearSignalingTimeout();
-      this.peerReconnectAttempt = 0;
-      this.connectToHost(isRejoin);
-    });
-
-    this.peer.on('disconnected', () => {
-      if (this.destroyed || !this.peer || this.peer.destroyed) return;
-      this.schedulePeerReconnect();
-    });
-
-    this.peer.on('error', (err: { type?: string }) => {
-      if (this.destroyed) return;
-      const refCode = mapPeerErrorToRef(err.type);
-      if (
-        err.type === 'peer-unavailable' ||
-        err.type === 'network' ||
-        err.type === 'server-error' ||
-        err.type === 'socket-error' ||
-        err.type === 'socket-closed' ||
-        err.type === 'disconnected' ||
-        err.type === 'unavailable-id'
-      ) {
-        this.lastErrorRef = refCode;
-        this.isConnectingAttempt = false;
-        this.clearOpenTimeout();
-        this.clearSignalingTimeout();
-        this.scheduleRetry(isRejoin);
-      }
-    });
-  }
-
-  private schedulePeerReconnect(): void {
-    if (this.destroyed || !this.peer || this.peer.destroyed) return;
-    if (this.peerReconnectTimer !== null) return;
-
-    const delayIdx = Math.min(
-      this.peerReconnectAttempt,
-      CLIENT_RECONNECT_DELAYS_MS.length - 1
-    );
-    const delay = CLIENT_RECONNECT_DELAYS_MS[delayIdx];
-    this.peerReconnectAttempt += 1;
-
-    this.peerReconnectTimer = window.setTimeout(() => {
-      this.peerReconnectTimer = null;
-      if (
-        this.destroyed ||
-        !this.peer ||
-        this.peer.destroyed ||
-        !this.peer.disconnected
-      ) {
-        return;
-      }
-      try {
-        this.peer.reconnect();
-      } catch {
-        this.schedulePeerReconnect();
-      }
-    }, delay);
-  }
-
-  private connectToHost(isRejoin: boolean): void {
-    if (this.destroyed || this.isConnectingAttempt) return;
-    if (!this.peer || this.peer.destroyed) {
-      void this.initPeerAndConnect(isRejoin);
-      return;
-    }
-    if (this.peer.disconnected) {
-      try {
-        this.peer.reconnect();
-      } catch {
-        this.schedulePeerReconnect();
-      }
-    }
-
-    this.isConnectingAttempt = true;
-    const hostId = toHostPeerId(this.roomCode);
-
-    if (this.retryCount > 0) {
-      this.callbacks.onStatus(
-        `${isRejoin ? 'Reconnecting' : 'Connecting to room'}... Try ${Math.min(
-          this.retryCount + 1,
-          RETRY_DELAYS_MS.length
-        )} of ${RETRY_DELAYS_MS.length}`,
-        this.retryCount + 1,
-        RETRY_DELAYS_MS.length
-      );
+    this.transportMode = mode;
+    if (mode === 'relay') {
+      await this.startRelayClient();
     } else {
-      this.callbacks.onStatus(
-        isRejoin ? 'Reconnecting to room...' : 'Connecting to room...',
-        1,
-        RETRY_DELAYS_MS.length
-      );
+      await this.startDirectClient();
     }
+  }
 
-    let conn: DataConnection;
-    try {
-      conn = this.peer.connect(hostId, {
-        reliable: true,
-        serialization: 'json',
-      });
-    } catch {
-      this.lastErrorRef = 'peer-init-failed';
-      this.isConnectingAttempt = false;
-      this.scheduleRetry(isRejoin);
+  private async startRelayClient(): Promise<void> {
+    const client = getWarmAblyClient(this.playerId);
+    if (!client) {
+      this.transportMode = 'direct';
+      await this.startDirectClient();
       return;
     }
 
-    this.closeCurrentConn();
-    this.conn = conn;
+    this.relayClient = client;
+    const channel = client.channels.get(toRelayChannelName(this.roomCode));
+    this.relayChannel = channel;
 
-    this.iceMonitor = monitorIceConnection(conn, (refCode) => {
-      if (this.destroyed || this.conn !== conn) return;
-      this.lastErrorRef = refCode;
-      this.clearOpenTimeout();
-      this.stopHeartbeat();
-      this.isConnectingAttempt = false;
-      this.closeCurrentConn();
-      if (this.hasJoinedOnce) {
-        this.callbacks.onQuality('reconnecting');
-        this.callbacks.onStatus('Reconnecting to room...');
-        this.scheduleRetry(true);
-      } else {
-        this.scheduleRetry(isRejoin);
-      }
-    });
+    const onMessage = (ablyMsg: Ably.Message) => {
+      if (this.destroyed) return;
+      const env = ablyMsg.data as RelayEnvelope<HostToClientMessage> | undefined;
+      if (!env || typeof env !== 'object' || !env.payload) return;
+      // Strict self-echo & targeting guards
+      if (env.senderId === this.playerId) return;
+      if (env.targetId && env.targetId !== this.playerId) return;
+      if (env.excludeId && env.excludeId === this.playerId) return;
 
-    this.clearOpenTimeout();
-    this.openTimeoutTimer = window.setTimeout(() => {
-      if (this.destroyed || conn.open) return;
-      if (this.lastErrorRef === 'connection-timeout') {
-        this.lastErrorRef = 'ice-failed';
-      }
-      this.isConnectingAttempt = false;
-      this.closeCurrentConn();
-      this.scheduleRetry(isRejoin);
-    }, CONNECTION_TIMEOUT_MS);
-
-    conn.on('open', () => {
-      if (this.destroyed || this.conn !== conn) return;
-      this.clearOpenTimeout();
-      this.isConnectingAttempt = false;
-      this.retryCount = 0;
-      this.lastErrorRef = 'connection-timeout';
-      this.lastPongAt = Date.now();
-      this.awaitingPong = false;
-      this.callbacks.onQuality('good');
-      this.startHeartbeat();
-      this.callbacks.onConnected(isRejoin || this.hasJoinedOnce);
-      this.hasJoinedOnce = true;
-    });
-
-    conn.on('data', (raw) => {
-      if (this.destroyed || this.conn !== conn) return;
-      const msg = raw as HostToClientMessage;
-      if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
+      const msg = env.payload;
+      if (typeof msg !== 'object' || typeof msg.type !== 'string') return;
 
       if (msg.type === 'PONG') {
         const rtt = Date.now() - msg.sentAt;
@@ -983,87 +960,286 @@ export class AimClientSession {
         return;
       }
 
+      if (msg.type === 'JOIN_ACCEPTED' || msg.type === 'JOIN_REJECTED') {
+        this.joinResolved = true;
+        this.clearJoinTimers();
+        if (msg.type === 'JOIN_ACCEPTED') {
+          this.hasJoinedOnce = true;
+          this.lastPongAt = Date.now();
+          this.awaitingPong = false;
+          this.callbacks.onQuality('good');
+          this.startHeartbeat();
+        }
+      }
+
       this.callbacks.onMessage(msg);
-    });
-
-    const handleClose = () => {
-      if (this.destroyed || this.conn !== conn) return;
-      this.clearOpenTimeout();
-      this.stopHeartbeat();
-      if (this.iceMonitor) {
-        this.iceMonitor.stop();
-        this.iceMonitor = null;
-      }
-      this.isConnectingAttempt = false;
-      this.conn = null;
-
-      if (this.hasJoinedOnce) {
-        this.callbacks.onQuality('reconnecting');
-        this.callbacks.onStatus('Reconnecting to room...');
-        this.scheduleRetry(true);
-      } else {
-        this.scheduleRetry(false);
-      }
     };
 
-    conn.on('close', handleClose);
-    conn.on('error', handleClose);
+    this.relayMsgHandler = onMessage;
+
+    try {
+      await channel.subscribe('h2c', onMessage);
+      void channel.presence
+        .enter({ role: 'player', playerId: this.playerId })
+        .catch(() => {});
+
+      if (this.destroyed) return;
+
+      this.joinResolved = false;
+      this.callbacks.onConnected(this.hasJoinedOnce);
+
+      // At most ONE quiet resend at +1.2s in case the Host phone was waking from lock
+      this.clearJoinTimers();
+      this.joinResendTimer = window.setTimeout(() => {
+        this.joinResendTimer = null;
+        if (this.destroyed || this.joinResolved || !this.lastSentJoinPayload) return;
+        this.send(this.lastSentJoinPayload);
+      }, RELAY_JOIN_RESEND_MS);
+
+      // Single crisp 6s timeout checking Presence for host presence
+      this.joinTimeoutTimer = window.setTimeout(() => {
+        this.joinTimeoutTimer = null;
+        if (this.destroyed || this.joinResolved) return;
+        void this.handleRelayJoinTimeout();
+      }, RELAY_JOIN_TIMEOUT_MS);
+    } catch {
+      if (!this.destroyed) {
+        this.callbacks.onFailed(
+          'Could not join the room. Check your internet and try again.',
+          'relay-error'
+        );
+      }
+    }
   }
 
-  private scheduleRetry(isRejoin: boolean, customError?: string): void {
-    if (this.destroyed) return;
-    if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
-
-    const maxAttempts = RETRY_DELAYS_MS.length;
-    if (this.retryCount >= maxAttempts) {
-      if (isRejoin) {
-        // Keep gently retrying on rejoin every 4s instead of killing a live match
-        this.callbacks.onQuality('reconnecting');
-        this.retryTimer = window.setTimeout(() => {
-          this.retryTimer = null;
-          if (!this.destroyed) {
-            this.connectToHost(true);
-          }
-        }, 4000);
-        return;
+  private async handleRelayJoinTimeout(): Promise<void> {
+    let hostPresent = false;
+    try {
+      if (this.relayChannel) {
+        const members = await this.relayChannel.presence.get();
+        hostPresent = members.some(
+          (m) => (m.data as { role?: string } | undefined)?.role === 'host'
+        );
       }
+    } catch {
+      hostPresent = false;
+    }
 
-      const defaultMessage =
-        this.lastErrorRef === 'peer-unavailable'
-          ? "Couldn't find that room. Check the code and make sure your friend's screen is still open."
-          : this.lastErrorRef === 'network-blocked'
-            ? 'Network blocked the connection. Try switching Wi-Fi or mobile hotspot.'
-            : this.lastErrorRef === 'signaling-timeout'
-              ? 'Room server took too long to respond. Check your internet and try again.'
-              : "Could not join the room. Check the code, keep the host's screen open, or try the same Wi-Fi / hotspot.";
+    if (this.destroyed || this.joinResolved) return;
 
-      this.callbacks.onFailed(customError ?? defaultMessage, this.lastErrorRef);
+    if (!hostPresent) {
+      this.callbacks.onFailed(
+        'Room not found — check the code or ask your friend to open the lobby.',
+        'room-not-found'
+      );
+    } else {
+      this.callbacks.onFailed(
+        "Host didn't respond — ask your friend to bring the app back on screen.",
+        'host-timeout'
+      );
+    }
+  }
+
+  private async startDirectClient(): Promise<void> {
+    if (this.destroyed) return;
+    const fetchedIce = await fetchIceServers();
+    if (this.destroyed) return;
+
+    try {
+      this.peer = new Peer(buildPeerOptions(undefined, fetchedIce));
+    } catch {
+      this.callbacks.onFailed(
+        'Could not join the room right now. Check your internet and try again.',
+        'peer-init-failed'
+      );
       return;
     }
 
-    const delay = RETRY_DELAYS_MS[this.retryCount];
-    this.retryCount += 1;
+    const hostId = toHostPeerId(this.roomCode);
 
-    this.callbacks.onStatus(
-      `${isRejoin ? 'Reconnecting' : 'Connecting to room'}... Try ${this.retryCount} of ${maxAttempts}`,
-      this.retryCount,
-      maxAttempts
-    );
+    const failOnce = (message: string, refCode: string) => {
+      if (this.destroyed || this.joinResolved) return;
+      this.clearDirectTimeout();
+      this.callbacks.onFailed(message, refCode);
+    };
 
-    this.retryTimer = window.setTimeout(() => {
-      this.retryTimer = null;
-      if (!this.destroyed) {
-        this.connectToHost(isRejoin);
+    this.clearDirectTimeout();
+    this.directTimeoutTimer = window.setTimeout(() => {
+      failOnce(
+        'Room not found — check the code or try the same Wi-Fi / hotspot.',
+        'direct-timeout'
+      );
+    }, DIRECT_TIMEOUT_MS);
+
+    this.peer.on('open', () => {
+      if (this.destroyed || !this.peer) return;
+      let conn: DataConnection;
+      try {
+        conn = this.peer.connect(hostId, {
+          reliable: true,
+          serialization: 'json',
+        });
+      } catch {
+        failOnce(
+          'Could not join the room. Try the same Wi-Fi / hotspot.',
+          'peer-init-failed'
+        );
+        return;
       }
-    }, delay);
+
+      this.conn = conn;
+
+      conn.on('open', () => {
+        if (this.destroyed || this.conn !== conn) return;
+        this.clearDirectTimeout();
+        this.lastPongAt = Date.now();
+        this.awaitingPong = false;
+        this.callbacks.onQuality('good');
+        this.startHeartbeat();
+        this.callbacks.onConnected(this.hasJoinedOnce);
+        this.hasJoinedOnce = true;
+      });
+
+      conn.on('data', (raw) => {
+        if (this.destroyed || this.conn !== conn) return;
+        const msg = raw as HostToClientMessage;
+        if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
+
+        if (msg.type === 'PONG') {
+          const rtt = Date.now() - msg.sentAt;
+          this.lastPongAt = Date.now();
+          this.awaitingPong = false;
+          this.callbacks.onQuality(rtt > 700 ? 'weak' : 'good');
+          return;
+        }
+
+        if (msg.type === 'JOIN_ACCEPTED' || msg.type === 'JOIN_REJECTED') {
+          this.joinResolved = true;
+        }
+
+        this.callbacks.onMessage(msg);
+      });
+
+      conn.on('close', () => {
+        if (this.destroyed || this.conn !== conn) return;
+        this.stopHeartbeat();
+        if (this.hasJoinedOnce) {
+          this.callbacks.onQuality('reconnecting');
+        } else {
+          failOnce(
+            'Could not connect directly. Try the same Wi-Fi / hotspot.',
+            'direct-closed'
+          );
+        }
+      });
+
+      conn.on('error', () => {
+        if (this.destroyed || this.conn !== conn) return;
+        failOnce(
+          'Could not connect directly. Try the same Wi-Fi / hotspot.',
+          'direct-error'
+        );
+      });
+    });
+
+    this.peer.on('error', (err: { type?: string }) => {
+      if (this.destroyed) return;
+      if (err.type === 'peer-unavailable') {
+        failOnce(
+          'Room not found — check the code or ask your friend to open the lobby.',
+          'room-not-found'
+        );
+      } else if (err.type === 'network' || err.type === 'server-error') {
+        failOnce(
+          'Network blocked direct connection. Try the same Wi-Fi / hotspot.',
+          'network-blocked'
+        );
+      } else {
+        failOnce(
+          'Could not join the room. Try the same Wi-Fi / hotspot.',
+          err.type || 'direct-error'
+        );
+      }
+    });
+  }
+
+  private handleOnlineOrVisible = (): void => {
+    if (this.destroyed) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
+
+    if (this.transportMode === 'relay' && this.relayClient && this.relayChannel) {
+      ensureAblyConnected(this.relayClient);
+      void this.relayChannel.presence
+        .enter({ role: 'player', playerId: this.playerId })
+        .catch(() => {});
+      if (this.hasJoinedOnce) {
+        this.send({ type: 'PING', playerId: this.playerId, sentAt: Date.now() });
+      }
+      return;
+    }
+
+    if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
+      try {
+        this.peer.reconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    if (this.conn && this.conn.open && this.hasJoinedOnce) {
+      this.send({ type: 'PING', playerId: this.playerId, sentAt: Date.now() });
+    }
+  };
+
+  send(msg: ClientToHostMessage): boolean {
+    let outgoing = msg;
+    if (msg.type === 'HIT_CLAIM' && msg.snapshotDataUrl) {
+      const clamped = clampHitSnapshot(msg.snapshotDataUrl);
+      outgoing =
+        clamped === msg.snapshotDataUrl
+          ? msg
+          : { ...msg, snapshotDataUrl: clamped };
+    }
+
+    if (outgoing.type === 'JOIN' || outgoing.type === 'REJOIN') {
+      this.lastSentJoinPayload = outgoing;
+    }
+
+    if (this.transportMode === 'relay') {
+      if (!this.relayChannel || this.destroyed) return false;
+      const envelope: RelayEnvelope<ClientToHostMessage> = {
+        senderId: this.playerId,
+        payload: outgoing,
+      };
+      void this.relayChannel.publish('c2h', envelope).catch(() => {
+        // Ignore transient send failures
+      });
+      return true;
+    }
+
+    try {
+      if (this.conn && this.conn.open) {
+        this.conn.send(outgoing);
+        return true;
+      }
+    } catch {
+      // Ignore
+    }
+    return false;
   }
 
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.heartbeatTimer = window.setInterval(() => {
-      if (this.destroyed || !this.conn || !this.conn.open) return;
+      if (this.destroyed) return;
+      if (this.transportMode === 'relay') {
+        if (!this.relayChannel) return;
+      } else if (!this.conn || !this.conn.open) {
+        return;
+      }
       const sincePong = Date.now() - this.lastPongAt;
-      if (this.awaitingPong && sincePong > 6500) {
+      if (this.awaitingPong && sincePong > 7500) {
         this.callbacks.onQuality('weak');
       }
       this.awaitingPong = true;
@@ -1078,45 +1254,54 @@ export class AimClientSession {
     }
   }
 
-  private clearSignalingTimeout(): void {
-    if (this.signalingTimeoutTimer !== null) {
-      window.clearTimeout(this.signalingTimeoutTimer);
-      this.signalingTimeoutTimer = null;
+  private clearJoinTimers(): void {
+    if (this.joinResendTimer !== null) {
+      window.clearTimeout(this.joinResendTimer);
+      this.joinResendTimer = null;
+    }
+    if (this.joinTimeoutTimer !== null) {
+      window.clearTimeout(this.joinTimeoutTimer);
+      this.joinTimeoutTimer = null;
     }
   }
 
-  private clearOpenTimeout(): void {
-    if (this.openTimeoutTimer !== null) {
-      window.clearTimeout(this.openTimeoutTimer);
-      this.openTimeoutTimer = null;
+  private clearDirectTimeout(): void {
+    if (this.directTimeoutTimer !== null) {
+      window.clearTimeout(this.directTimeoutTimer);
+      this.directTimeoutTimer = null;
     }
   }
 
-  private closeCurrentConn(): void {
-    if (this.iceMonitor) {
-      this.iceMonitor.stop();
-      this.iceMonitor = null;
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    window.removeEventListener('online', this.handleOnlineOrVisible);
+    document.removeEventListener('visibilitychange', this.handleOnlineOrVisible);
+    this.stopHeartbeat();
+    this.clearJoinTimers();
+    this.clearDirectTimeout();
+
+    if (this.relayChannel) {
+      const ch = this.relayChannel;
+      this.relayChannel = null;
+      if (this.relayMsgHandler) {
+        ch.unsubscribe('h2c', this.relayMsgHandler);
+        this.relayMsgHandler = null;
+      }
+      void ch.presence.leave().catch(() => {}).finally(() => {
+        void ch.detach().catch(() => {});
+      });
     }
+    this.relayClient = null;
+
     if (this.conn) {
-      const oldConn = this.conn;
-      this.conn = null;
       try {
-        oldConn.close();
+        this.conn.close();
       } catch {
         // Ignore
       }
+      this.conn = null;
     }
-  }
-
-  private cleanupPeer(): void {
-    this.stopHeartbeat();
-    this.clearSignalingTimeout();
-    this.clearOpenTimeout();
-    if (this.peerReconnectTimer !== null) {
-      window.clearTimeout(this.peerReconnectTimer);
-      this.peerReconnectTimer = null;
-    }
-    this.closeCurrentConn();
     if (this.peer) {
       try {
         this.peer.destroy();
@@ -1125,29 +1310,5 @@ export class AimClientSession {
       }
       this.peer = null;
     }
-  }
-
-  send(msg: ClientToHostMessage): boolean {
-    try {
-      if (this.conn && this.conn.open) {
-        this.conn.send(msg);
-        return true;
-      }
-    } catch {
-      // Ignore
-    }
-    return false;
-  }
-
-  destroy(): void {
-    if (this.destroyed) return;
-    this.destroyed = true;
-    window.removeEventListener('online', this.handleOnlineOrVisible);
-    document.removeEventListener('visibilitychange', this.handleOnlineOrVisible);
-    if (this.retryTimer !== null) {
-      window.clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-    }
-    this.cleanupPeer();
   }
 }

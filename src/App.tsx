@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { DataConnection } from 'peerjs';
 import { GameScreen } from './components/GameScreen';
 import { HomeScreen } from './components/HomeScreen';
 import { LobbyScreen } from './components/LobbyScreen';
@@ -9,9 +8,15 @@ import { SplashIntro } from './components/SplashIntro';
 import {
   AimClientSession,
   AimHostSession,
+  ConnectionMode,
+  HostPeerHandle,
   WakeLockGuard,
+  clampHitSnapshot,
   generateRoomCode,
+  getConnectionMode,
+  prewarmNetwork,
   sanitizeRoomCode,
+  subscribeConnectionMode,
 } from './lib/network';
 import { sound } from './lib/sound';
 import {
@@ -89,6 +94,9 @@ export default function App() {
   const [room, setRoom] = useState<RoomState | null>(null);
   const [isHost, setIsHost] = useState(false);
   const [selfQuality, setSelfQuality] = useState<ConnectionQuality>('good');
+  const [connectionMode, setConnectionMode] = useState<ConnectionMode>(() =>
+    getConnectionMode()
+  );
   const [isBusy, setIsBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -120,6 +128,13 @@ export default function App() {
   useEffect(() => {
     nicknameRef.current = nickname;
   }, [nickname]);
+
+  // Pre-warm instant WSS relay connection silently so Create/Join is instantaneous
+  useEffect(() => {
+    const unsubscribe = subscribeConnectionMode(setConnectionMode);
+    void prewarmNetwork(selfId);
+    return unsubscribe;
+  }, [selfId]);
 
   // Unlock Web Audio on first user interaction
   useEffect(() => {
@@ -348,7 +363,7 @@ export default function App() {
     (
       knownPlayerId: string | null,
       msg: ClientToHostMessage,
-      conn: DataConnection
+      conn: HostPeerHandle
     ) => {
       const host = hostSessionRef.current;
       const current = roomRef.current;
@@ -649,57 +664,63 @@ export default function App() {
         winnerId: null,
       };
 
-      const session = new AimHostSession(code, {
-        onReady: (openedCode) => {
-          roomRef.current = { ...initialRoom, roomCode: openedCode };
-          setRoom(roomRef.current);
-          setIsHost(true);
-          setIsBusy(false);
-          setStatusMessage(null);
-          setErrorMessage(null);
-          setErrorRef(null);
-          setNoticeMessage(null);
-          setNoticeRef(null);
-          saveActiveRoom(openedCode);
-          navigateTo('lobby');
+      const session = new AimHostSession(
+        code,
+        {
+          onReady: (openedCode, mode) => {
+            setConnectionMode(mode);
+            roomRef.current = { ...initialRoom, roomCode: openedCode };
+            setRoom(roomRef.current);
+            setIsHost(true);
+            setIsBusy(false);
+            setStatusMessage(null);
+            setErrorMessage(null);
+            setErrorRef(null);
+            setNoticeMessage(null);
+            setNoticeRef(null);
+            saveActiveRoom(openedCode);
+            navigateTo('lobby');
+          },
+          onError: (friendlyMessage, retryable, refCode) => {
+            if (
+              retryable &&
+              (refCode === 'unavailable-id' ||
+                friendlyMessage.includes('already in use')) &&
+              attemptNum < 3
+            ) {
+              handleCreateRoom(generateRoomCode(), attemptNum + 1);
+              return;
+            }
+            setIsBusy(false);
+            setStatusMessage(null);
+            if (screenRef.current === 'home') {
+              setErrorMessage(friendlyMessage);
+              setErrorRef(refCode ?? null);
+            } else {
+              setNoticeMessage(friendlyMessage);
+              setNoticeRef(refCode ?? null);
+            }
+          },
+          onMessage: (pid, msg, handle) => {
+            handleHostIncomingMessage(pid, msg, handle);
+          },
+          onConnectionClosed: (pid) => {
+            if (!pid) return;
+            const current = roomRef.current;
+            if (!current) return;
+            commitHostState({
+              ...current,
+              players: current.players.map((p) =>
+                p.id === pid
+                  ? { ...p, connected: false, quality: 'reconnecting' }
+                  : p
+              ),
+            });
+          },
         },
-        onError: (friendlyMessage, retryable, refCode) => {
-          if (
-            retryable &&
-            (refCode === 'unavailable-id' ||
-              friendlyMessage.includes('already in use')) &&
-            attemptNum < 3
-          ) {
-            handleCreateRoom(generateRoomCode(), attemptNum + 1);
-            return;
-          }
-          setIsBusy(false);
-          setStatusMessage(null);
-          if (screenRef.current === 'home') {
-            setErrorMessage(friendlyMessage);
-            setErrorRef(refCode ?? null);
-          } else {
-            setNoticeMessage(friendlyMessage);
-            setNoticeRef(refCode ?? null);
-          }
-        },
-        onMessage: (pid, msg, conn) => {
-          handleHostIncomingMessage(pid, msg, conn);
-        },
-        onConnectionClosed: (pid) => {
-          if (!pid) return;
-          const current = roomRef.current;
-          if (!current) return;
-          commitHostState({
-            ...current,
-            players: current.players.map((p) =>
-              p.id === pid
-                ? { ...p, connected: false, quality: 'reconnecting' }
-                : p
-            ),
-          });
-        },
-      });
+        selfId,
+        cleanName
+      );
 
       hostSessionRef.current = session;
       session.start();
@@ -817,7 +838,7 @@ export default function App() {
       setErrorMessage(null);
       setErrorRef(null);
       setIsBusy(true);
-      setStatusMessage('Connecting to room...');
+      setStatusMessage('Joining room...');
 
       if (clientSessionRef.current) {
         clientSessionRef.current.destroy();
@@ -997,9 +1018,11 @@ export default function App() {
       const current = roomRef.current;
       if (!current) return;
 
+      const safeSnapshot = clampHitSnapshot(snapshotDataUrl);
+
       if (isHost) {
         // Process Host's own shot through the exact same sequential authority rules
-        const fakeConn = {} as DataConnection;
+        const selfHandle: HostPeerHandle = { id: selfId, send: () => {} };
         handleHostIncomingMessage(
           selfId,
           {
@@ -1007,9 +1030,9 @@ export default function App() {
             playerId: selfId,
             targetId,
             timestamp: Date.now(),
-            snapshotDataUrl,
+            snapshotDataUrl: safeSnapshot,
           },
-          fakeConn
+          selfHandle
         );
       } else {
         clientSessionRef.current?.send({
@@ -1017,7 +1040,7 @@ export default function App() {
           playerId: selfId,
           targetId,
           timestamp: Date.now(),
-          snapshotDataUrl,
+          snapshotDataUrl: safeSnapshot,
         });
       }
     },
@@ -1191,6 +1214,7 @@ export default function App() {
           statusMessage={statusMessage}
           errorMessage={errorMessage}
           errorRef={errorRef}
+          connectionMode={connectionMode}
         />
       )}
 
@@ -1264,6 +1288,7 @@ export default function App() {
           settings={localSettings}
           onUpdateSettings={handleUpdateLocalSettings}
           onClose={() => setSettingsOpen(false)}
+          connectionMode={connectionMode}
         />
       )}
     </>

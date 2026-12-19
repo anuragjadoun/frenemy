@@ -373,13 +373,15 @@ export function createHitSnapshot(sourceCanvas: HTMLCanvasElement): string | und
     }
   };
 
-  const first = encodeAt(190, 0.35);
-  if (first && first.length <= MAX_SNAPSHOT_BYTES) {
+  const maxBytes = 18 * 1024;
+
+  const first = encodeAt(180, 0.3);
+  if (first && first.length <= maxBytes) {
     return first;
   }
 
-  const second = encodeAt(150, 0.22);
-  if (second && second.length <= MAX_SNAPSHOT_BYTES) {
+  const second = encodeAt(140, 0.22);
+  if (second && second.length <= maxBytes) {
     return second;
   }
 

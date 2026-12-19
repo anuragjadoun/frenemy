@@ -1,6 +1,7 @@
 import { ArrowRight, Crosshair, Settings } from 'lucide-react';
 import { FormEvent, useEffect } from 'react';
-import { sanitizeRoomCode } from '../lib/network';
+import { APP_VERSION } from '../config/version';
+import { ConnectionMode, sanitizeRoomCode } from '../lib/network';
 import { sound } from '../lib/sound';
 import { BrandLogo } from './BrandLogo';
 import { InstallAppRow } from './InstallAppRow';
@@ -18,6 +19,7 @@ interface HomeScreenProps {
   statusMessage: string | null;
   errorMessage: string | null;
   errorRef?: string | null;
+  connectionMode?: ConnectionMode;
 }
 
 export function HomeScreen({
@@ -33,6 +35,7 @@ export function HomeScreen({
   statusMessage,
   errorMessage,
   errorRef,
+  connectionMode = 'offline',
 }: HomeScreenProps) {
   const cleanName = nickname.trim();
   const canJoin = sanitizeRoomCode(joinCode).length === 4 && !isBusy;
@@ -218,7 +221,27 @@ export function HomeScreen({
 
       {/* Subtle Footer */}
       <footer className="mx-auto w-full max-w-md min-w-0 break-words px-5 pb-5 pt-4 text-center text-[11px] tracking-[0.04em] text-[#8B8E96]">
-        Designed and developed by Anurag jadoun
+        <p>Designed and developed by Anurag jadoun</p>
+        <p className="mt-1.5 inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 text-[10px] tracking-[0.03em] text-[#8B8E96]">
+          <span
+            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+              connectionMode === 'relay'
+                ? 'bg-[#0D0D0F]'
+                : connectionMode === 'direct'
+                  ? 'bg-[#8B8E96]'
+                  : 'bg-[#C81E2B]'
+            }`}
+            aria-hidden="true"
+          />
+          <span className="font-mono tabular-nums">
+            v{APP_VERSION} ·{' '}
+            {connectionMode === 'relay'
+              ? 'Live Relay'
+              : connectionMode === 'direct'
+                ? 'Direct Mode (Add relay key for mobile data)'
+                : 'Offline'}
+          </span>
+        </p>
       </footer>
     </div>
   );
