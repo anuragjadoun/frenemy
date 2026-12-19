@@ -50,6 +50,7 @@ export function LanJoinView({
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const runIdRef = useRef(0);
+  const handlingScanRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -71,6 +72,9 @@ export function LanJoinView({
 
   const handleDecodedOffer = useCallback(
     async (raw: string) => {
+      if (handlingScanRef.current) return;
+      handlingScanRef.current = true;
+
       const runId = ++runIdRef.current;
       setErrorMsg(null);
       setErrorDiag(null);
@@ -82,6 +86,7 @@ export function LanJoinView({
       if (runIdRef.current !== runId) return;
 
       if (!result.ok) {
+        handlingScanRef.current = false;
         const parsed = splitLanErrorAndDiag(result.error);
         setErrorMsg(parsed.message);
         setErrorDiag(parsed.diag);
@@ -109,8 +114,9 @@ export function LanJoinView({
         setStep('show-answer');
       } catch {
         if (runIdRef.current !== runId) return;
+        handlingScanRef.current = false;
         setErrorMsg('Could not render reply QR image. Use Copy reply below or try again.');
-        setErrorDiag('Diag: friend | local:none | remote:none | ice:none | dc:none | pair:ok | qr-fail');
+        setErrorDiag('Diag: friend | L:host:none | R:host:none | ice:none | sig:none | dc:none | qr-fail');
         setStep('error');
       }
     },
@@ -119,6 +125,7 @@ export function LanJoinView({
 
   const handleTryAgain = () => {
     runIdRef.current += 1;
+    handlingScanRef.current = false;
     setErrorMsg(null);
     setErrorDiag(null);
     setAnswerCode('');

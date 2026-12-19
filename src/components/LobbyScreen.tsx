@@ -117,6 +117,7 @@ export function LobbyScreen({
   const copyTimerRef = useRef<number | null>(null);
   const genTimeoutRef = useRef<number | null>(null);
   const pairingRunIdRef = useRef(0);
+  const handlingScanRef = useRef(false);
   const lastSuccessTickRef = useRef(pairSuccessTick);
 
   const clearGenTimeout = useCallback(() => {
@@ -141,6 +142,7 @@ export function LobbyScreen({
     if (pairSuccessTick !== lastSuccessTickRef.current) {
       lastSuccessTickRef.current = pairSuccessTick;
       pairingRunIdRef.current += 1;
+      handlingScanRef.current = false;
       clearGenTimeout();
       setPairingStep('idle');
       setActivePairId(null);
@@ -157,6 +159,7 @@ export function LobbyScreen({
   // Surface Wi-Fi pairing watchdog error if connection stalls after scanning answer
   useEffect(() => {
     if (pairError && (!activePairId || pairError.pairId === activePairId)) {
+      handlingScanRef.current = false;
       clearGenTimeout();
       const parsed = splitLanErrorAndDiag(pairError.message);
       setPairingErrorMsg(parsed.message);
@@ -174,6 +177,7 @@ export function LobbyScreen({
   const generateOfferQr = useCallback(async () => {
     if (!onCreateLanOffer) return;
     const runId = ++pairingRunIdRef.current;
+    handlingScanRef.current = false;
     clearGenTimeout();
 
     setOfferCode('');
@@ -193,7 +197,7 @@ export function LobbyScreen({
       pairingRunIdRef.current += 1;
       setPairingErrorMsg('Could not prepare Wi-Fi QR in time. Tap Retry QR.');
       setPairingErrorDiag(
-        'Diag: host | local:none | remote:none | ice:none | dc:none | pair:ok | offer-timeout'
+        'Diag: host | L:host:none | R:host:none | ice:none | sig:none | dc:none | offer-timeout'
       );
       setPairingStep('error');
     }, 6000);
@@ -213,7 +217,7 @@ export function LobbyScreen({
         clearGenTimeout();
         setPairingErrorMsg('Could not encode Wi-Fi pairing code. Tap Retry QR.');
         setPairingErrorDiag(
-          'Diag: host | local:none | remote:none | ice:none | dc:none | pair:ok | encode-fail'
+          'Diag: host | L:host:none | R:host:none | ice:none | sig:none | dc:none | encode-fail'
         );
         setPairingStep('error');
         return;
@@ -232,7 +236,7 @@ export function LobbyScreen({
       setPairingErrorDiag(
         errObj?.diag ??
           parsed.diag ??
-          `Diag: host | local:none | remote:none | ice:none | dc:none | pair:ok | ${
+          `Diag: host | L:host:none | R:host:none | ice:none | sig:none | dc:none | ${
             errObj?.refCode ?? 'offer-timeout'
           }`
       );
@@ -264,7 +268,7 @@ export function LobbyScreen({
         'Could not render QR image. Use Copy code below or tap Retry QR.'
       );
       setPairingErrorDiag(
-        'Diag: host | local:none | remote:none | ice:none | dc:none | pair:ok | qr-fail'
+        'Diag: host | L:host:none | R:host:none | ice:none | sig:none | dc:none | qr-fail'
       );
       setPairingStep('error');
     }
@@ -291,6 +295,7 @@ export function LobbyScreen({
 
   const handleCancelPairing = useCallback(() => {
     pairingRunIdRef.current += 1;
+    handlingScanRef.current = false;
     clearGenTimeout();
     if (activePairId) {
       onCancelLanOffer?.(activePairId);
@@ -310,7 +315,8 @@ export function LobbyScreen({
 
   const handleAcceptAnswerCode = useCallback(
     async (raw: string) => {
-      if (!onAcceptLanAnswer) return;
+      if (!onAcceptLanAnswer || handlingScanRef.current) return;
+      handlingScanRef.current = true;
       setPairingErrorMsg(null);
       setPairingErrorDiag(null);
       setPasteError(null);
@@ -318,6 +324,7 @@ export function LobbyScreen({
 
       const result = await onAcceptLanAnswer(activePairId ?? '', raw);
       if (!result.ok) {
+        handlingScanRef.current = false;
         const parsed = splitLanErrorAndDiag(result.error);
         setPairingErrorMsg(parsed.message);
         setPairingErrorDiag(parsed.diag);
@@ -492,7 +499,10 @@ export function LobbyScreen({
 
                   <button
                     type="button"
-                    onClick={() => setPairingStep('scan-answer')}
+                    onClick={() => {
+                      handlingScanRef.current = false;
+                      setPairingStep('scan-answer');
+                    }}
                     className="flex h-12 w-full max-w-full items-center justify-center gap-2 rounded-[6px] bg-[#0D0D0F] px-4 text-[14px] font-bold text-white transition-transform active:scale-[0.985]"
                   >
                     <Camera className="h-4 w-4 shrink-0" strokeWidth={2} />
@@ -561,7 +571,7 @@ export function LobbyScreen({
               {pairingStep === 'connecting' && (
                 <div className="space-y-2 py-5 text-center">
                   <p className="text-[15px] font-bold text-[#0D0D0F]">
-                    Connecting on Wi-Fi...
+                    Reply scanned — linking...
                   </p>
                   <p className="text-[12px] text-[#5D6068]">
                     Waiting for friend to join the lobby.
