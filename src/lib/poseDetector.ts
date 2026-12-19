@@ -19,9 +19,10 @@ const WASM_CDN_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MED
 const POSE_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
 
-const MAX_CAPTURE_WIDTH = 480;
+const MAX_CAPTURE_WIDTH = 360;
 const MIN_LANDMARK_VISIBILITY = 0.32;
-const CROSSHAIR_RADIUS_CSS_PX = 44; // Matches 88px outer lens diameter
+const CROSSHAIR_RADIUS_PORTRAIT_PX = 44; // Matches 88px outer lens diameter
+const CROSSHAIR_RADIUS_LANDSCAPE_PX = 36; // Matches ~72px outer lens diameter in short landscape
 
 export type DetectorStatus = 'idle' | 'loading' | 'ready' | 'fallback';
 
@@ -177,7 +178,7 @@ class PoseDetectorService {
 
   /**
    * Captures an ISOLATED center-cropped frame matching the exact visible `object-cover`
-   * screen rectangle (max 480px wide) so queued rapid-fire shots never overwrite each other.
+   * screen rectangle (max 360px wide) so queued rapid-fire shots never overwrite each other.
    */
   captureFrame(video: HTMLVideoElement): CapturedShotFrame | null {
     const vw = video.videoWidth;
@@ -216,9 +217,14 @@ class PoseDetectorService {
 
     ctx.drawImage(video, sx, sy, sWidth, sHeight, 0, 0, width, height);
 
+    const isShortLandscape = dispW > dispH && dispH <= 540;
+    const radiusCssPx = isShortLandscape
+      ? CROSSHAIR_RADIUS_LANDSCAPE_PX
+      : CROSSHAIR_RADIUS_PORTRAIT_PX;
+
     const lensRadiusPx = Math.max(
       14,
-      Math.min(width * 0.3, (CROSSHAIR_RADIUS_CSS_PX / Math.max(1, dispW)) * width)
+      Math.min(width * 0.3, (radiusCssPx / Math.max(1, dispW)) * width)
     );
 
     return { canvas, ctx, width, height, lensRadiusPx };

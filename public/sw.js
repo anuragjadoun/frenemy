@@ -1,4 +1,4 @@
-const CACHE_NAME = 'frenemy-shell-v3';
+const CACHE_NAME = 'frenemy-shell-v4';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',

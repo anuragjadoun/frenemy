@@ -58,6 +58,7 @@ export function HomeScreen({
     e.preventDefault();
     if (!canJoin) return;
     sound.unlock();
+    sound.playLock();
     onJoinRoom(joinCode);
   };
 
@@ -120,9 +121,10 @@ export function HomeScreen({
               disabled={busy}
               onClick={() => {
                 sound.unlock();
+                sound.playLock();
                 onCreateRoom();
               }}
-              className="flex h-13 w-full max-w-full items-center justify-center gap-2 rounded-[6px] bg-[#0D0D0F] px-5 text-[15px] font-bold text-white transition-transform hover:bg-[#1E1E22] active:scale-[0.985] disabled:cursor-not-allowed disabled:bg-[#5D6068]"
+              className="flex h-13 w-full max-w-full items-center justify-center gap-2 rounded-[6px] bg-[#0D0D0F] px-5 text-[15px] font-bold text-white transition-none hover:bg-[#1E1E22] active:scale-[0.97] disabled:cursor-not-allowed disabled:bg-[#5D6068]"
             >
               <span>{isCreatingRoom ? 'Creating room...' : 'Create Room'}</span>
               {!isCreatingRoom && (
@@ -158,7 +160,7 @@ export function HomeScreen({
                 <button
                   type="submit"
                   disabled={!canJoin}
-                  className="h-12 shrink-0 rounded-[6px] border border-[#0D0D0F] bg-transparent px-5 text-[14px] font-bold text-[#0D0D0F] transition-colors hover:bg-[#0D0D0F] hover:text-white active:scale-[0.985] disabled:cursor-not-allowed disabled:border-[#D3D6DC] disabled:text-[#9A9DA6] disabled:hover:bg-transparent disabled:hover:text-[#9A9DA6]"
+                  className="h-12 shrink-0 rounded-[6px] border border-[#0D0D0F] bg-transparent px-5 text-[14px] font-bold text-[#0D0D0F] transition-none hover:bg-[#0D0D0F] hover:text-white active:scale-[0.97] disabled:cursor-not-allowed disabled:border-[#D3D6DC] disabled:text-[#9A9DA6] disabled:hover:bg-transparent disabled:hover:text-[#9A9DA6]"
                 >
                   {isJoiningRoom ? 'Joining room...' : 'Join'}
                 </button>
@@ -185,9 +187,10 @@ export function HomeScreen({
                 type="button"
                 onClick={() => {
                   sound.unlock();
+                  sound.playLock();
                   onPracticeMode();
                 }}
-                className="flex min-h-[44px] w-full max-w-full items-center justify-between gap-2 px-0 text-left text-[14px] font-semibold text-[#0D0D0F] transition-colors hover:text-[#C81E2B]"
+                className="flex min-h-[44px] w-full max-w-full items-center justify-between gap-2 px-0 text-left text-[14px] font-semibold text-[#0D0D0F] transition-none hover:text-[#C81E2B] active:scale-[0.99]"
               >
                 <span className="inline-flex min-w-0 items-center gap-2.5">
                   <Crosshair

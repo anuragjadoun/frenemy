@@ -21,7 +21,7 @@ import {
   RoomState,
 } from '../types';
 import { DamageOverlay } from './DamageOverlay';
-import { TacticalPistol } from './TacticalPistol';
+import { TacticalPistol, TacticalPistolHandle } from './TacticalPistol';
 
 interface GameScreenProps {
   mode: 'multiplayer' | 'practice';
@@ -118,16 +118,17 @@ export function GameScreen({
   const [torchOn, setTorchOn] = useState(false);
   const [simpleMode, setSimpleMode] = useState(false);
 
+  const pistolRef = useRef<TacticalPistolHandle | null>(null);
+  const tickTopRef = useRef<SVGGElement | null>(null);
+  const tickBottomRef = useRef<SVGGElement | null>(null);
+  const tickLeftRef = useRef<SVGGElement | null>(null);
+  const tickRightRef = useRef<SVGGElement | null>(null);
+  const captureRafRef = useRef<number | null>(null);
+  const captureTimeoutRef = useRef<number | null>(null);
   const [ammo, setAmmo] = useState(MAG_SIZE);
   const [reloading, setReloading] = useState(false);
   const ammoRef = useRef(MAG_SIZE);
   const reloadingRef = useRef(false);
-  const [recoilSeq, setRecoilSeq] = useState(0);
-  const [flashMeta, setFlashMeta] = useState<{ rotation: number; scale: number }>({
-    rotation: 0,
-    scale: 1,
-  });
-  const [crosshairBloom, setCrosshairBloom] = useState(false);
 
   // Damage & Hit FX state
   const [hitSplashSeq, setHitSplashSeq] = useState(0);
@@ -532,6 +533,8 @@ export function GameScreen({
       if (reticleTimerRef.current) window.clearTimeout(reticleTimerRef.current);
       if (bloomTimerRef.current) window.clearTimeout(bloomTimerRef.current);
       if (shakeTimerRef.current) window.clearTimeout(shakeTimerRef.current);
+      if (captureRafRef.current !== null) window.cancelAnimationFrame(captureRafRef.current);
+      if (captureTimeoutRef.current !== null) window.clearTimeout(captureTimeoutRef.current);
     };
   }, [mode, stopCamera]);
 
@@ -708,14 +711,8 @@ export function GameScreen({
     [drainShotQueue]
   );
 
-  // Instant non-blocking fire triggered on onPointerDown
+  // Instant non-blocking zero-delay fire triggered strictly on onPointerDown
   const handleFire = useCallback(() => {
-    try {
-      sound.unlock();
-    } catch {
-      // Ignore
-    }
-
     const currentMode = modeRef.current;
     const currentMe = meRef.current;
     if (currentMode === 'multiplayer' && (!currentMe || !currentMe.alive)) return;
@@ -734,35 +731,41 @@ export function GameScreen({
       return;
     }
 
-    lastFireAtRef.current = now;
-
-    // Instant zero-lag firing response + randomized muzzle fire
-    const nextAmmo = Math.max(0, ammoRef.current - 1);
-    ammoRef.current = nextAmmo;
-    setAmmo(nextAmmo);
-    setFlashMeta({
-      rotation: (Math.random() - 0.5) * 50, // ±25 deg
-      scale: 0.85 + Math.random() * 0.4, // 0.85x–1.25x
-    });
-    setRecoilSeq((s) => s + 1);
-    triggerShake('shot');
-
-    // Crosshair bloom outward then snap cleanly back in
-    setCrosshairBloom(true);
-    if (bloomTimerRef.current) window.clearTimeout(bloomTimerRef.current);
-    bloomTimerRef.current = window.setTimeout(() => {
-      setCrosshairBloom(false);
-    }, 85);
-
+    // LINE 1: Fire gunshot audio immediately BEFORE any state updates, DOM work, or canvas work
     try {
       sound.playShot();
     } catch {
       // Ignore
     }
+
+    lastFireAtRef.current = now;
+
+    // Trigger recoil, blowback slide, muzzle flame, smoke, brass shell, rim light & isolated shake via DOM refs ONLY
+    pistolRef.current?.triggerShot();
+    triggerShake('shot');
+
+    // Synchronous zero-render crosshair bloom outward then snap back
+    if (tickTopRef.current) tickTopRef.current.style.transform = 'translateY(-6px)';
+    if (tickBottomRef.current) tickBottomRef.current.style.transform = 'translateY(6px)';
+    if (tickLeftRef.current) tickLeftRef.current.style.transform = 'translateX(-6px)';
+    if (tickRightRef.current) tickRightRef.current.style.transform = 'translateX(6px)';
+    if (bloomTimerRef.current) window.clearTimeout(bloomTimerRef.current);
+    bloomTimerRef.current = window.setTimeout(() => {
+      if (tickTopRef.current) tickTopRef.current.style.transform = '';
+      if (tickBottomRef.current) tickBottomRef.current.style.transform = '';
+      if (tickLeftRef.current) tickLeftRef.current.style.transform = '';
+      if (tickRightRef.current) tickRightRef.current.style.transform = '';
+    }, 85);
+
+    // Minimal state update (DamageOverlay & TacticalPistol are memoized and never re-render)
+    const nextAmmo = Math.max(0, ammoRef.current - 1);
+    ammoRef.current = nextAmmo;
+    setAmmo(nextAmmo);
+
     try {
-      navigator.vibrate?.(25);
+      navigator.vibrate?.(35);
     } catch {
-      // Ignore
+      // Ignore vibrate restrictions
     }
 
     if (nextAmmo === 0) {
@@ -802,52 +805,82 @@ export function GameScreen({
           )
         );
       } else {
-        sound.playMiss();
+        try {
+          sound.playMiss();
+        } catch {
+          // Ignore
+        }
         setTransientReticle('miss', 'No target', 650);
       }
       return;
     }
 
-    const video = videoRef.current;
-    const frame = video ? poseDetector.captureFrame(video) : null;
-
-    if (currentMode === 'practice') {
+    if (currentMode === 'multiplayer') {
+      onShotFiredRef.current();
+    } else {
       setPracticeShots((s) => s + 1);
-      if (!video || !frame) {
-        sound.playMiss();
-        setTransientReticle('miss', 'No target', 650);
-        return;
-      }
-      enqueueShot({ kind: 'practice-camera', frame });
-      return;
     }
 
-    onShotFiredRef.current();
+    const shotTimestamp = now;
 
-    const currentRoom = roomRef.current;
-    if (!frame || !currentRoom) {
-      sound.playMiss();
-      setTransientReticle('miss', 'No target', 650);
-      return;
-    }
+    // Defer ALL camera frame capture & AI work so audio + weapon kick paint instantaneously on this tick
+    captureRafRef.current = window.requestAnimationFrame(() => {
+      captureRafRef.current = null;
+      captureTimeoutRef.current = window.setTimeout(() => {
+        captureTimeoutRef.current = null;
+        if (!mountedRef.current) return;
 
-    const candidates = currentRoom.players.filter(
-      (p) => p.id !== selfIdRef.current && p.alive && Boolean(p.hsv)
-    );
+        const video = videoRef.current;
+        const frame = video ? poseDetector.captureFrame(video) : null;
 
-    if (candidates.length === 0) {
-      sound.playMiss();
-      setTransientReticle('miss', 'No target', 650);
-      return;
-    }
+        if (modeRef.current === 'practice') {
+          if (!video || !frame) {
+            try {
+              sound.playMiss();
+            } catch {
+              // Ignore
+            }
+            setTransientReticle('miss', 'No target', 650);
+            return;
+          }
+          enqueueShot({ kind: 'practice-camera', frame });
+          return;
+        }
 
-    const shotId = `shot-${now}-${Math.random().toString(36).slice(2, 8)}`;
-    enqueueShot({
-      kind: 'multiplayer',
-      frame,
-      shotId,
-      strictness: currentRoom.settings.strictness,
-      candidates,
+        const currentRoom = roomRef.current;
+        if (!frame || !currentRoom) {
+          try {
+            sound.playMiss();
+          } catch {
+            // Ignore
+          }
+          setTransientReticle('miss', 'No target', 650);
+          return;
+        }
+
+        const candidates = currentRoom.players.filter(
+          (p) => p.id !== selfIdRef.current && p.alive && Boolean(p.hsv)
+        );
+
+        if (candidates.length === 0) {
+          try {
+            sound.playMiss();
+          } catch {
+            // Ignore
+          }
+          setTransientReticle('miss', 'No target', 650);
+          return;
+        }
+
+        const shotId = `shot-${shotTimestamp}-${Math.random().toString(36).slice(2, 8)}`;
+        enqueueShot({
+          kind: 'multiplayer',
+          frame,
+          shotId,
+          strictness: currentRoom.settings.strictness,
+          candidates,
+        });
+      }, 0);
     });
   }, [enqueueShot, setTransientReticle, startReload, triggerShake]);
 
@@ -879,13 +912,14 @@ export function GameScreen({
       type="button"
       onPointerDown={(e) => {
         e.preventDefault();
+        e.stopPropagation();
         handleFire();
       }}
       disabled={mode === 'multiplayer' && (!me || !me.alive)}
-      className="flex h-[78px] w-[78px] shrink-0 touch-manipulation items-center justify-center rounded-full border-[3px] border-[#C81E2B] bg-[#0D0D0F]/55 text-[11px] font-extrabold tracking-[0.16em] text-white uppercase transition-transform active:scale-92 disabled:opacity-35"
+      className="flex h-[78px] w-[78px] shrink-0 touch-none select-none items-center justify-center rounded-full border-[3px] border-[#C81E2B] bg-[#0D0D0F]/55 text-[11px] font-extrabold tracking-[0.16em] text-white uppercase transition-none active:scale-92 disabled:opacity-35 landscape-short:h-[70px] landscape-short:w-[70px]"
       aria-label="Fire"
     >
-      <span className="flex h-[62px] w-[62px] items-center justify-center rounded-full bg-[#C81E2B] shadow-[0_0_24px_rgba(200,30,43,0.45)]">
+      <span className="pointer-events-none flex h-[62px] w-[62px] items-center justify-center rounded-full bg-[#C81E2B] shadow-[0_0_24px_rgba(200,30,43,0.45)] landscape-short:h-[54px] landscape-short:w-[54px]">
         Fire
       </span>
     </button>
@@ -901,9 +935,12 @@ export function GameScreen({
         {!alignRight && (
           <button
             type="button"
-            onClick={startReload}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              startReload();
+            }}
             disabled={reloading || ammo >= MAG_SIZE}
-            className="inline-flex min-h-[40px] items-center gap-1.5 text-[12px] font-bold tracking-[0.08em] text-white uppercase [text-shadow:0_1px_5px_rgba(0,0,0,0.9)] disabled:opacity-50"
+            className="inline-flex min-h-[40px] touch-none select-none items-center gap-1.5 text-[12px] font-bold tracking-[0.08em] text-white uppercase transition-none [text-shadow:0_1px_5px_rgba(0,0,0,0.9)] active:scale-95 disabled:opacity-50"
           >
             <RotateCw
               className={`h-3.5 w-3.5 shrink-0 ${reloading ? 'animate-spin' : ''}`}
@@ -917,7 +954,7 @@ export function GameScreen({
           <button
             type="button"
             onClick={() => void toggleTorch()}
-            className="flex h-10 w-10 items-center justify-center text-white"
+            className="flex h-10 w-10 items-center justify-center text-white active:scale-90"
             aria-label="Toggle flashlight"
           >
             {torchOn ? (
@@ -931,9 +968,12 @@ export function GameScreen({
         {alignRight && (
           <button
             type="button"
-            onClick={startReload}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              startReload();
+            }}
             disabled={reloading || ammo >= MAG_SIZE}
-            className="inline-flex min-h-[40px] items-center gap-1.5 text-[12px] font-bold tracking-[0.08em] text-white uppercase [text-shadow:0_1px_5px_rgba(0,0,0,0.9)] disabled:opacity-50"
+            className="inline-flex min-h-[40px] touch-none select-none items-center gap-1.5 text-[12px] font-bold tracking-[0.08em] text-white uppercase transition-none [text-shadow:0_1px_5px_rgba(0,0,0,0.9)] active:scale-95 disabled:opacity-50"
           >
             <RotateCw
               className={`h-3.5 w-3.5 shrink-0 ${reloading ? 'animate-spin' : ''}`}
@@ -973,8 +1013,6 @@ export function GameScreen({
       </div>
     </div>
   );
-
-  const tickOffset = crosshairBloom ? 6 : 0;
 
   return (
     <div className="match-lock fixed inset-0 z-0 h-[100dvh] w-full max-w-full bg-[#000] text-white select-none">
@@ -1038,13 +1076,13 @@ export function GameScreen({
                 style={{ left: `${t.x}%`, top: `${t.y}%` }}
               >
                 <div
-                  className="flex h-20 w-20 flex-col items-center justify-center rounded-full border-2 border-white/95"
+                  className="flex h-20 w-20 flex-col items-center justify-center rounded-full border-2 border-white/95 landscape-short:h-14 landscape-short:w-14"
                   style={{
                     backgroundColor: t.color,
                     opacity: t.hitAt ? 0.3 : 0.9,
                   }}
                 >
-                  <span className="text-[11px] font-bold tracking-[0.06em] text-white uppercase">
+                  <span className="text-[11px] font-bold tracking-[0.06em] text-white uppercase landscape-short:text-[10px]">
                     {t.name}
                   </span>
                 </div>
@@ -1053,73 +1091,50 @@ export function GameScreen({
           </div>
         )}
 
-        {/* Center Precision Lens Reticle (88px outer ring, 14px ticks, 4px dot — dark SVG backing instead of CSS filter) */}
+        {/* Center Precision Lens Reticle (88px portrait / ~72px short landscape — DOM-ref bloom, zero lag) */}
         <div className="pointer-events-none fixed top-1/2 left-1/2 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center bg-transparent">
           <svg
-            width="140"
-            height="140"
             viewBox="0 0 140 140"
             fill="none"
-            className="overflow-visible"
+            className="h-[140px] w-[140px] overflow-visible landscape-short:h-[115px] landscape-short:w-[115px]"
             aria-hidden="true"
           >
-            {/* Dark halo outline strokes for crisp visibility over bright walls without CSS filter */}
+            {/* Outer ring dark halo + foreground */}
             <circle cx="70" cy="70" r="44" stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" />
-            <line x1="70" y1={7 - tickOffset} x2="70" y2={21 - tickOffset} stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" strokeLinecap="square" />
-            <line x1="70" y1={119 + tickOffset} x2="70" y2={133 + tickOffset} stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" strokeLinecap="square" />
-            <line x1={7 - tickOffset} y1="70" x2={21 - tickOffset} y2="70" stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" strokeLinecap="square" />
-            <line x1={119 + tickOffset} y1="70" x2={133 + tickOffset} y2="70" stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" strokeLinecap="square" />
-            <circle cx="70" cy="70" r="3" fill="rgba(0,0,0,0.6)" />
-
-            {/* Crisp foreground reticle */}
             <circle
               cx="70"
               cy="70"
               r="44"
               stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.92)'}
               strokeWidth={reticle.kind === 'hit' ? '2.25' : '1.75'}
-              className="transition-all duration-75"
             />
-            <line
-              x1="70"
-              y1={7 - tickOffset}
-              x2="70"
-              y2={21 - tickOffset}
-              stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
-              strokeWidth="1.75"
-              strokeLinecap="square"
-              className="transition-all duration-75"
-            />
-            <line
-              x1="70"
-              y1={119 + tickOffset}
-              x2="70"
-              y2={133 + tickOffset}
-              stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
-              strokeWidth="1.75"
-              strokeLinecap="square"
-              className="transition-all duration-75"
-            />
-            <line
-              x1={7 - tickOffset}
-              y1="70"
-              x2={21 - tickOffset}
-              y2="70"
-              stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
-              strokeWidth="1.75"
-              strokeLinecap="square"
-              className="transition-all duration-75"
-            />
-            <line
-              x1={119 + tickOffset}
-              y1="70"
-              x2={133 + tickOffset}
-              y2="70"
-              stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'}
-              strokeWidth="1.75"
-              strokeLinecap="square"
-              className="transition-all duration-75"
-            />
+
+            {/* Top tick */}
+            <g ref={tickTopRef}>
+              <line x1="70" y1={7} x2="70" y2={21} stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" strokeLinecap="square" />
+              <line x1="70" y1={7} x2="70" y2={21} stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'} strokeWidth="1.75" strokeLinecap="square" />
+            </g>
+
+            {/* Bottom tick */}
+            <g ref={tickBottomRef}>
+              <line x1="70" y1={119} x2="70" y2={133} stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" strokeLinecap="square" />
+              <line x1="70" y1={119} x2="70" y2={133} stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'} strokeWidth="1.75" strokeLinecap="square" />
+            </g>
+
+            {/* Left tick */}
+            <g ref={tickLeftRef}>
+              <line x1={7} y1="70" x2={21} y2="70" stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" strokeLinecap="square" />
+              <line x1={7} y1="70" x2={21} y2="70" stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'} strokeWidth="1.75" strokeLinecap="square" />
+            </g>
+
+            {/* Right tick */}
+            <g ref={tickRightRef}>
+              <line x1={119} y1="70" x2={133} y2="70" stroke="rgba(0,0,0,0.6)" strokeWidth="3.5" strokeLinecap="square" />
+              <line x1={119} y1="70" x2={133} y2="70" stroke={reticle.kind === 'hit' ? '#C81E2B' : 'rgba(255,255,255,0.95)'} strokeWidth="1.75" strokeLinecap="square" />
+            </g>
+
+            {/* Center dot */}
+            <circle cx="70" cy="70" r="3" fill="rgba(0,0,0,0.6)" />
             <circle
               cx="70"
               cy="70"
@@ -1142,12 +1157,8 @@ export function GameScreen({
           )}
         </div>
 
-        {/* Realistic First-Person Tactical Pistol & Muzzle Fire System */}
-        <TacticalPistol
-          shotSeq={recoilSeq}
-          flashRotation={flashMeta.rotation}
-          flashScale={flashMeta.scale}
-        />
+        {/* Realistic First-Person Tactical Pistol & Muzzle Fire System (DOM-ref triggered) */}
+        <TacticalPistol ref={pistolRef} />
       </div>
 
       {/* Reconnecting text banner */}
@@ -1157,8 +1168,8 @@ export function GameScreen({
         </div>
       )}
 
-      {/* Top HUD — guaranteed left/right safe padding (never clips at 360px) */}
-      <header className="hud-safe-top hud-safe-x fixed inset-x-0 top-0 z-30 flex w-full max-w-full min-w-0 items-center justify-between gap-2">
+      {/* Top HUD — guaranteed left/right safe padding (never clips at 360px or short landscape) */}
+      <header className="hud-safe-top hud-safe-x fixed inset-x-0 top-0 z-30 flex w-full max-w-full min-w-0 items-center justify-between gap-2 landscape-short:py-1">
         {mode === 'multiplayer' && me ? (
           <div className="flex min-w-0 items-center gap-3.5 [text-shadow:0_1px_5px_rgba(0,0,0,0.9)]">
             <div className="flex items-center gap-2">
@@ -1260,19 +1271,24 @@ export function GameScreen({
               <button
                 type="button"
                 onClick={() => {
+                  try {
+                    sound.playLock();
+                  } catch {
+                    // Ignore
+                  }
                   setLeaveConfirm(false);
                   leavingRef.current = true;
                   stopCamera();
                   onLeave();
                 }}
-                className="min-h-[36px] border-b-2 border-[#C81E2B] px-1 text-[11px] font-bold tracking-[0.1em] text-[#FF8C94] uppercase"
+                className="min-h-[36px] border-b-2 border-[#C81E2B] px-1 text-[11px] font-bold tracking-[0.1em] text-[#FF8C94] uppercase active:scale-95"
               >
                 Exit
               </button>
               <button
                 type="button"
                 onClick={() => setLeaveConfirm(false)}
-                className="flex h-9 w-9 items-center justify-center text-white/80"
+                className="flex h-9 w-9 items-center justify-center text-white/80 active:scale-90"
                 aria-label="Cancel exit"
               >
                 <X className="h-4 w-4" />
@@ -1281,8 +1297,16 @@ export function GameScreen({
           ) : (
             <button
               type="button"
-              onClick={() => setLeaveConfirm(true)}
-              className="min-h-[40px] px-0.5 text-[11px] font-bold tracking-[0.12em] text-white/90 uppercase"
+              onClick={() => {
+                try {
+                  sound.unlock();
+                  sound.playLock();
+                } catch {
+                  // Ignore
+                }
+                setLeaveConfirm(true);
+              }}
+              className="min-h-[40px] px-0.5 text-[11px] font-bold tracking-[0.12em] text-white/90 uppercase active:scale-95"
             >
               Leave
             </button>

@@ -228,7 +228,7 @@ export function ColorScanner({
   return (
     <div className="fixed inset-0 z-50 flex w-full max-w-full flex-col overflow-x-hidden bg-[#0D0D0F] text-white match-lock select-none">
       {/* Top bar — minimal text over dark edge */}
-      <div className="safe-top flex w-full min-w-0 items-center justify-between gap-2 px-5 py-3">
+      <div className="safe-top safe-x flex w-full min-w-0 items-center justify-between gap-2 px-5 py-3 landscape-short:py-1.5">
         <div className="min-w-0 flex-1">
           <h2 className="truncate text-[15px] font-bold tracking-[-0.02em]">
             {mode === 'scan' ? 'Scan My Shirt' : 'Test Shot'}
@@ -327,7 +327,7 @@ export function ColorScanner({
       </div>
 
       {/* Seamless Zero-Card Bottom Sheet */}
-      <div className="safe-bottom w-full max-w-full bg-[#FAFAFB] px-5 pb-5 pt-4 text-[#0D0D0F]">
+      <div className="safe-bottom safe-x max-h-[48dvh] w-full max-w-full overflow-y-auto bg-[#FAFAFB] px-5 pb-5 pt-4 text-[#0D0D0F] landscape-short:py-3">
         {mode === 'scan' ? (
           <div className="mx-auto w-full max-w-md min-w-0 space-y-4">
             {/* Current Locked Swatch */}

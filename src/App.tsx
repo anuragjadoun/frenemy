@@ -125,7 +125,11 @@ export default function App() {
   useEffect(() => {
     const unlock = () => sound.unlock();
     window.addEventListener('pointerdown', unlock, { once: true, passive: true });
-    return () => window.removeEventListener('pointerdown', unlock);
+    window.addEventListener('touchstart', unlock, { once: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('touchstart', unlock);
+    };
   }, []);
 
   // Screen Wake Lock listener

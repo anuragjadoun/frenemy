@@ -142,7 +142,7 @@ export const DEFAULT_NETWORK_CONFIG: AdvancedNetworkConfig = {
 export const MAX_PLAYERS = 12;
 export const MAG_SIZE = 20;
 export const RELOAD_DURATION_MS = 800;
-export const FIRE_COOLDOWN_MS = 110;
+export const FIRE_COOLDOWN_MS = 95;
 
 // ---------------------------------------------------------------------------
 // Strict Client -> Host Message Protocol

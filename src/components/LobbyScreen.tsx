@@ -1,6 +1,8 @@
 import { ArrowLeft, Camera, Check, Crosshair, Play } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { describeColorName } from '../lib/colorMatch';
+import { poseDetector } from '../lib/poseDetector';
+import { sound } from '../lib/sound';
 import {
   ConnectionQuality,
   DetectionStrictness,
@@ -90,6 +92,7 @@ export function LobbyScreen({
   const linkTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    void poseDetector.ensureLoaded();
     return () => {
       if (codeTimerRef.current !== null) window.clearTimeout(codeTimerRef.current);
       if (linkTimerRef.current !== null) window.clearTimeout(linkTimerRef.current);
@@ -307,8 +310,12 @@ export function LobbyScreen({
           <div className="mt-5 grid w-full min-w-0 grid-cols-2 gap-2.5">
             <button
               type="button"
-              onClick={() => setScannerMode('scan')}
-              className="flex min-h-[46px] min-w-0 items-center justify-center gap-1.5 rounded-[6px] bg-[#0D0D0F] px-3 text-[13px] font-bold text-white transition-transform hover:bg-[#1E1E22] active:scale-[0.985]"
+              onClick={() => {
+                sound.unlock();
+                sound.playLock();
+                setScannerMode('scan');
+              }}
+              className="flex min-h-[46px] min-w-0 items-center justify-center gap-1.5 rounded-[6px] bg-[#0D0D0F] px-3 text-[13px] font-bold text-white transition-none hover:bg-[#1E1E22] active:scale-[0.97]"
             >
               <Camera className="h-4 w-4 shrink-0" strokeWidth={1.9} />
               <span className="truncate">
@@ -318,8 +325,12 @@ export function LobbyScreen({
 
             <button
               type="button"
-              onClick={() => setScannerMode('test')}
-              className="flex min-h-[46px] min-w-0 items-center justify-center gap-1.5 rounded-[6px] border border-[#0D0D0F] bg-transparent px-3 text-[13px] font-semibold text-[#0D0D0F] transition-colors hover:bg-[#0D0D0F] hover:text-white"
+              onClick={() => {
+                sound.unlock();
+                sound.playLock();
+                setScannerMode('test');
+              }}
+              className="flex min-h-[46px] min-w-0 items-center justify-center gap-1.5 rounded-[6px] border border-[#0D0D0F] bg-transparent px-3 text-[13px] font-semibold text-[#0D0D0F] transition-none hover:bg-[#0D0D0F] hover:text-white active:scale-[0.97]"
             >
               <Crosshair className="h-4 w-4 shrink-0" strokeWidth={1.9} />
               <span className="truncate">Test Shot</span>
@@ -327,8 +338,12 @@ export function LobbyScreen({
 
             <button
               type="button"
-              onClick={onToggleReady}
-              className={`col-span-2 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-[6px] border px-3 text-[13px] font-semibold transition-colors ${
+              onClick={() => {
+                sound.unlock();
+                sound.playLock();
+                onToggleReady();
+              }}
+              className={`col-span-2 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-[6px] border px-3 text-[13px] font-semibold transition-none active:scale-[0.97] ${
                 me?.ready
                   ? 'border-[#0D0D0F] bg-[#0D0D0F] text-white'
                   : 'border-[#C8CBD2] bg-transparent text-[#0D0D0F] hover:border-[#0D0D0F]'
@@ -499,8 +514,12 @@ export function LobbyScreen({
                 <button
                   type="button"
                   disabled={!allColorsLocked}
-                  onClick={() => onStartMatch(false)}
-                  className="flex h-13 w-full max-w-full items-center justify-center gap-2 rounded-[6px] bg-[#0D0D0F] px-4 text-[15px] font-bold text-white transition-transform hover:bg-[#1E1E22] active:scale-[0.985] disabled:cursor-not-allowed disabled:bg-[#E5E6EA] disabled:text-[#8B8E96]"
+                  onClick={() => {
+                    sound.unlock();
+                    sound.playLock();
+                    onStartMatch(false);
+                  }}
+                  className="flex h-13 w-full max-w-full items-center justify-center gap-2 rounded-[6px] bg-[#0D0D0F] px-4 text-[15px] font-bold text-white transition-none hover:bg-[#1E1E22] active:scale-[0.97] disabled:cursor-not-allowed disabled:bg-[#E5E6EA] disabled:text-[#8B8E96]"
                 >
                   <Play className="h-4 w-4 shrink-0 fill-current" />
                   <span>Start Match</span>

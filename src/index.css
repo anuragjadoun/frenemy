@@ -1,5 +1,7 @@
 @import "tailwindcss";
 
+@custom-variant landscape-short (@media (orientation: landscape) and (max-height: 540px));
+
 @theme {
   --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -73,6 +75,16 @@
 
 .hud-safe-bottom {
   padding-bottom: max(20px, env(safe-area-inset-bottom, 0px));
+}
+
+@media (orientation: landscape) and (max-height: 540px) {
+  .hud-safe-top {
+    padding-top: max(6px, env(safe-area-inset-top, 0px));
+  }
+
+  .hud-safe-bottom {
+    padding-bottom: max(10px, env(safe-area-inset-bottom, 0px));
+  }
 }
 
 .match-lock {

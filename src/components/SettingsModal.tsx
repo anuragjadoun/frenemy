@@ -61,7 +61,7 @@ export function SettingsModal({
       aria-labelledby="settings-title"
     >
       {/* Clean Full-Width Sheet Header */}
-      <header className="safe-top mx-auto flex w-full max-w-md min-w-0 items-center justify-between border-b border-[#E5E6EA] px-5 py-4">
+      <header className="safe-top safe-x mx-auto flex w-full max-w-md min-w-0 items-center justify-between border-b border-[#E5E6EA] px-5 py-4">
         <h2
           id="settings-title"
           className="text-[18px] font-extrabold tracking-[-0.025em] text-[#0D0D0F]"
@@ -78,7 +78,7 @@ export function SettingsModal({
         </button>
       </header>
 
-      <div className="safe-bottom mx-auto w-full max-w-md min-w-0 flex-1 overflow-y-auto px-5 pb-10">
+      <div className="safe-bottom safe-x mx-auto w-full max-w-md min-w-0 flex-1 overflow-y-auto px-5 pb-10">
         <div className="divide-y divide-[#E5E6EA]">
           {/* Sound Toggle */}
           <div className="flex min-w-0 items-center justify-between gap-4 py-5">

@@ -47,7 +47,7 @@ export function ResultsScreen({
             </h1>
             <div className="mt-3 flex flex-wrap items-center gap-3 text-[13px] text-[#5D6068]">
               <span className="font-mono font-semibold text-[#0D0D0F] tabular-nums">
-                {winner.kills} eliminations
+                {winner.kills} {winner.kills === 1 ? 'elimination' : 'eliminations'}
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">{winner.hp} HP left</span>

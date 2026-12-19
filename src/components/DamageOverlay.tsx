@@ -1,3 +1,5 @@
+import { memo } from 'react';
+
 interface DamageOverlayProps {
   hpPercent: number; // 0..100
   enabled: boolean;
@@ -13,7 +15,7 @@ const CORNER_SPLASH_STYLES: Record<0 | 1 | 2 | 3, string> = {
   3: 'radial-gradient(ellipse 54% 48% at 100% 100%, rgba(168,16,28,0.82) 0%, rgba(130,12,22,0.34) 48%, transparent 78%)',
 };
 
-export function DamageOverlay({
+export const DamageOverlay = memo(function DamageOverlay({
   hpPercent,
   enabled,
   hitSplashSeq,
@@ -209,4 +211,4 @@ export function DamageOverlay({
       )}
     </>
   );
-}
+});
