@@ -1,0 +1,6 @@
+{
+  "name": "frenemy",
+  "description": "Zero-database, phone-to-phone AR laser tag game you can play outdoors with friends.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": []
+}
