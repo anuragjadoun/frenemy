@@ -17,6 +17,7 @@ interface HomeScreenProps {
   isBusy: boolean;
   statusMessage: string | null;
   errorMessage: string | null;
+  errorRef?: string | null;
 }
 
 export function HomeScreen({
@@ -31,6 +32,7 @@ export function HomeScreen({
   isBusy,
   statusMessage,
   errorMessage,
+  errorRef,
 }: HomeScreenProps) {
   const cleanName = nickname.trim();
   const canJoin = sanitizeRoomCode(joinCode).length === 4 && !isBusy;
@@ -176,7 +178,12 @@ export function HomeScreen({
                 className="w-full break-words text-sm font-medium leading-relaxed text-[#C81E2B]"
                 role="alert"
               >
-                {errorMessage}
+                <span>{errorMessage}</span>
+                {errorRef && (
+                  <span className="ml-1.5 inline-block font-mono text-[11px] font-normal text-[#8B8E96]">
+                    Ref: {errorRef}
+                  </span>
+                )}
               </p>
             )}
 

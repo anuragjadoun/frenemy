@@ -1,4 +1,4 @@
-const CACHE_NAME = 'frenemy-shell-v1';
+const CACHE_NAME = 'frenemy-shell-v2';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -39,6 +39,9 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   // Strictly ignore cross-origin traffic (PeerJS, STUN/TURN, MediaPipe WASM, models, fonts)
   if (url.origin !== self.location.origin) return;
+
+  // Strictly bypass API routes (always network-only, never cached)
+  if (url.pathname.startsWith('/api/')) return;
 
   // Network-First for HTML navigations so updates & ?room=CODE invite links always stay fresh
   if (request.mode === 'navigate') {

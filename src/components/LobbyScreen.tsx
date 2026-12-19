@@ -24,6 +24,7 @@ interface LobbyScreenProps {
   onStartMatch: (force?: boolean) => void;
   onLeaveRoom: () => void;
   noticeMessage: string | null;
+  noticeRef?: string | null;
 }
 
 const HP_OPTIONS = [50, 75, 100, 150];
@@ -51,6 +52,7 @@ export function LobbyScreen({
   onStartMatch,
   onLeaveRoom,
   noticeMessage,
+  noticeRef,
 }: LobbyScreenProps) {
   const [scannerMode, setScannerMode] = useState<'scan' | 'test' | null>(null);
   const [copiedState, setCopiedState] = useState<'code' | 'link' | null>(null);
@@ -189,7 +191,12 @@ export function LobbyScreen({
 
         {noticeMessage && (
           <p className="break-words text-sm font-medium text-[#C81E2B]" role="status">
-            {noticeMessage}
+            <span>{noticeMessage}</span>
+            {noticeRef && (
+              <span className="ml-1.5 inline-block font-mono text-[11px] font-normal text-[#8B8E96]">
+                Ref: {noticeRef}
+              </span>
+            )}
           </p>
         )}
 

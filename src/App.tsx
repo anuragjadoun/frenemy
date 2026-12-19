@@ -92,7 +92,9 @@ export default function App() {
   const [isBusy, setIsBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorRef, setErrorRef] = useState<string | null>(null);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
+  const [noticeRef, setNoticeRef] = useState<string | null>(null);
 
   // Active hit proof & disputes
   const [activeHitProof, setActiveHitProof] = useState<HitProof | null>(null);
@@ -603,14 +605,15 @@ export default function App() {
     (attemptCode?: string, attemptNum = 0) => {
       sound.unlock();
       setErrorMessage(null);
+      setErrorRef(null);
       setIsBusy(true);
-      setStatusMessage('Opening room...');
+      setStatusMessage('Creating room...');
 
       const cleanName = nicknameRef.current.trim() || 'Player 1';
       saveNickname(cleanName);
       setNicknameState(cleanName);
 
-      const code = attemptCode ?? generateRoomCode();
+      const code = attemptCode ? sanitizeRoomCode(attemptCode) : generateRoomCode();
       const savedColor = loadLastShirtColor();
 
       if (hostSessionRef.current) {
@@ -654,14 +657,17 @@ export default function App() {
           setIsBusy(false);
           setStatusMessage(null);
           setErrorMessage(null);
+          setErrorRef(null);
           setNoticeMessage(null);
+          setNoticeRef(null);
           saveActiveRoom(openedCode);
           navigateTo('lobby');
         },
-        onError: (friendlyMessage, retryable) => {
+        onError: (friendlyMessage, retryable, refCode) => {
           if (
             retryable &&
-            friendlyMessage.includes('already in use') &&
+            (refCode === 'unavailable-id' ||
+              friendlyMessage.includes('already in use')) &&
             attemptNum < 3
           ) {
             handleCreateRoom(generateRoomCode(), attemptNum + 1);
@@ -671,8 +677,10 @@ export default function App() {
           setStatusMessage(null);
           if (screenRef.current === 'home') {
             setErrorMessage(friendlyMessage);
+            setErrorRef(refCode ?? null);
           } else {
             setNoticeMessage(friendlyMessage);
+            setNoticeRef(refCode ?? null);
           }
         },
         onMessage: (pid, msg, conn) => {
@@ -714,7 +722,9 @@ export default function App() {
           setIsBusy(false);
           setStatusMessage(null);
           setErrorMessage(null);
+          setErrorRef(null);
           setNoticeMessage(null);
+          setNoticeRef(null);
           setIsHost(false);
           roomRef.current = msg.state;
           setRoom(msg.state);
@@ -733,6 +743,7 @@ export default function App() {
           setIsBusy(false);
           setStatusMessage(null);
           setErrorMessage(msg.message);
+          setErrorRef(msg.reason);
           teardownNetwork(false);
           break;
         }
@@ -778,6 +789,7 @@ export default function App() {
         case 'HOST_CLOSING': {
           teardownNetwork(false);
           setErrorMessage('The host closed the room.');
+          setErrorRef(null);
           navigateTo('home');
           break;
         }
@@ -794,6 +806,7 @@ export default function App() {
       const code = sanitizeRoomCode(codeInput);
       if (code.length !== 4) {
         setErrorMessage('Enter the 4-character room code.');
+        setErrorRef(null);
         return;
       }
 
@@ -802,6 +815,7 @@ export default function App() {
       setNicknameState(cleanName);
       setJoinCode(code);
       setErrorMessage(null);
+      setErrorRef(null);
       setIsBusy(true);
       setStatusMessage('Connecting to room...');
 
@@ -839,10 +853,11 @@ export default function App() {
         onMessage: (msg) => {
           handleClientMessage(msg);
         },
-        onFailed: (friendlyMessage) => {
+        onFailed: (friendlyMessage, refCode) => {
           setIsBusy(false);
           setStatusMessage(null);
           setErrorMessage(friendlyMessage);
+          setErrorRef(refCode ?? null);
           teardownNetwork(false);
         },
       });
@@ -1132,7 +1147,9 @@ export default function App() {
     teardownNetwork(true);
     setStatusMessage(null);
     setErrorMessage(null);
+    setErrorRef(null);
     setNoticeMessage(null);
+    setNoticeRef(null);
     navigateTo('home');
   }, [isHost, navigateTo, selfId, teardownNetwork]);
 
@@ -1173,6 +1190,7 @@ export default function App() {
           isBusy={isBusy}
           statusMessage={statusMessage}
           errorMessage={errorMessage}
+          errorRef={errorRef}
         />
       )}
 
@@ -1188,6 +1206,7 @@ export default function App() {
           onStartMatch={handleStartMatch}
           onLeaveRoom={handleLeaveToHome}
           noticeMessage={noticeMessage}
+          noticeRef={noticeRef}
         />
       )}
 
