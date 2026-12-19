@@ -18,12 +18,22 @@ export interface HostPeerHandle {
   close?: () => void;
 }
 
+export class LanPairingError extends Error {
+  readonly refCode: string;
+  constructor(message: string, refCode: string) {
+    super(message);
+    this.name = 'LanPairingError';
+    this.refCode = refCode;
+  }
+}
+
 export const MAX_HIT_SNAPSHOT_BYTES = 18 * 1024;
 export const LAN_CONNECT_ERROR_MESSAGE =
   "Couldn't connect on Wi-Fi — make sure all phones are on the exact same Wi-Fi and router allows device-to-device connections.";
 
 const LAN_CHANNEL_LABEL = 'frenemy-lan';
-const ICE_GATHER_TIMEOUT_MS = 1800;
+const CAMERA_PROBE_TIMEOUT_MS = 1500;
+const ICE_GATHER_TIMEOUT_MS = 2000;
 const LAN_CONNECT_TIMEOUT_MS = 8000;
 const HEARTBEAT_INTERVAL_MS = 3000;
 
@@ -96,6 +106,17 @@ export async function prewarmNetwork(_playerId: string): Promise<ConnectionMode>
  * when not yet granted, so Chrome Android exposes real 192.168.x.x LAN host
  * candidates instead of `.local` mDNS names that some Wi-Fi routers drop.
  */
+function stopStreamTracks(stream: MediaStream | null): void {
+  if (!stream) return;
+  stream.getTracks().forEach((track) => {
+    try {
+      track.stop();
+    } catch {
+      // Ignore
+    }
+  });
+}
+
 export async function unlockLocalIpForLan(): Promise<void> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     return;
@@ -103,13 +124,18 @@ export async function unlockLocalIpForLan(): Promise<void> {
 
   try {
     if (navigator.permissions && typeof navigator.permissions.query === 'function') {
-      const status = await navigator.permissions.query({
-        name: 'camera' as PermissionName,
-      });
-      if (status.state === 'granted') {
-        return;
-      }
-      if (status.state === 'denied') {
+      let permTimer: number | undefined;
+      const permState = await Promise.race([
+        navigator.permissions
+          .query({ name: 'camera' as PermissionName })
+          .then((status) => status.state)
+          .catch(() => 'prompt' as const),
+        new Promise<'prompt'>((resolve) => {
+          permTimer = window.setTimeout(() => resolve('prompt'), 400);
+        }),
+      ]);
+      if (permTimer !== undefined) window.clearTimeout(permTimer);
+      if (permState === 'granted' || permState === 'denied') {
         return;
       }
     }
@@ -117,20 +143,31 @@ export async function unlockLocalIpForLan(): Promise<void> {
     // Permissions API not supported for 'camera' on some browsers; fall through
   }
 
+  let timeoutId: number | undefined;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'environment' },
-      audio: false,
-    });
-    stream.getTracks().forEach((track) => {
-      try {
-        track.stop();
-      } catch {
-        // Ignore
-      }
-    });
+    // Attach immediate track cleanup so even if timeout wins, camera is never leaked
+    const probePromise = navigator.mediaDevices
+      .getUserMedia({
+        video: { facingMode: 'environment' },
+        audio: false,
+      })
+      .then((stream) => {
+        stopStreamTracks(stream);
+      })
+      .catch(() => {
+        // Ignore denied/busy camera probe and continue creating offer
+      });
+
+    await Promise.race([
+      probePromise,
+      new Promise<void>((resolve) => {
+        timeoutId = window.setTimeout(resolve, CAMERA_PROBE_TIMEOUT_MS);
+      }),
+    ]);
   } catch {
-    // Continue gracefully even if user declined camera permission
+    // Continue straight to WebRTC offer even if probe throws
+  } finally {
+    if (timeoutId !== undefined) window.clearTimeout(timeoutId);
   }
 }
 
@@ -337,16 +374,37 @@ export class AimHostSession {
     await waitForIceGatheringComplete(pc, ICE_GATHER_TIMEOUT_MS);
 
     if (this.destroyed || !this.peers.has(pairId)) {
-      throw new Error('Pairing cancelled');
+      throw new LanPairingError('Pairing cancelled.', 'offer-timeout');
     }
 
-    const localSdp = pc.localDescription?.sdp;
-    if (!localSdp) {
+    const localSdp = pc.localDescription?.sdp ?? '';
+    if (localSdp.trim().length < 20) {
       this.closeEntry(pairId, false);
-      throw new Error('Could not generate Wi-Fi pairing code.');
+      throw new LanPairingError(
+        'Could not gather local Wi-Fi address. Tap Retry QR.',
+        'ice-empty'
+      );
     }
 
-    const code = await encodeLanCode('offer', localSdp);
+    let code = '';
+    try {
+      code = await encodeLanCode('offer', localSdp);
+    } catch {
+      this.closeEntry(pairId, false);
+      throw new LanPairingError(
+        'Could not encode Wi-Fi pairing code. Tap Retry QR.',
+        'encode-fail'
+      );
+    }
+
+    if (!code || code.trim().length < 20) {
+      this.closeEntry(pairId, false);
+      throw new LanPairingError(
+        'Could not encode Wi-Fi pairing code. Tap Retry QR.',
+        'encode-fail'
+      );
+    }
+
     return { pairId, code };
   }
 

@@ -1,4 +1,5 @@
 import { ArrowLeft, Camera, Check, Crosshair, Play, UserPlus } from 'lucide-react';
+import QRCode from 'qrcode';
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { describeColorName } from '../lib/colorMatch';
 import { isLanAnswerCode } from '../lib/lanCodec';
@@ -14,7 +15,6 @@ import {
 import { BrandLogo } from './BrandLogo';
 import { ColorScanner } from './ColorScanner';
 import { LanQrScanner } from './LanQrScanner';
-import { QrCanvas } from './QrCanvas';
 
 interface LobbyScreenProps {
   room: RoomState;
@@ -95,43 +95,62 @@ export function LobbyScreen({
   const [pairingStep, setPairingStep] = useState<PairingStep>('idle');
   const [activePairId, setActivePairId] = useState<string | null>(null);
   const [offerCode, setOfferCode] = useState<string>('');
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [pairingErrorMsg, setPairingErrorMsg] = useState<string | null>(null);
+  const [pairingErrorRef, setPairingErrorRef] = useState<string | null>(null);
   const [copiedOffer, setCopiedOffer] = useState(false);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteValue, setPasteValue] = useState('');
   const [pasteError, setPasteError] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const genTimeoutRef = useRef<number | null>(null);
+  const pairingRunIdRef = useRef(0);
   const lastSuccessTickRef = useRef(pairSuccessTick);
+
+  const clearGenTimeout = useCallback(() => {
+    if (genTimeoutRef.current !== null) {
+      window.clearTimeout(genTimeoutRef.current);
+      genTimeoutRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     return () => {
+      pairingRunIdRef.current += 1;
+      clearGenTimeout();
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
     };
-  }, []);
+  }, [clearGenTimeout]);
 
   // Auto-close pairing UI as soon as the friend's DataChannel opens
   useEffect(() => {
     if (pairSuccessTick !== lastSuccessTickRef.current) {
       lastSuccessTickRef.current = pairSuccessTick;
+      pairingRunIdRef.current += 1;
+      clearGenTimeout();
       setPairingStep('idle');
       setActivePairId(null);
       setOfferCode('');
+      setQrDataUrl('');
       setPairingErrorMsg(null);
+      setPairingErrorRef(null);
       setPasteOpen(false);
       setPasteValue('');
       setPasteError(null);
     }
-  }, [pairSuccessTick]);
+  }, [pairSuccessTick, clearGenTimeout]);
 
   // Surface Wi-Fi pairing watchdog error if connection stalls after scanning answer
   useEffect(() => {
     if (pairError && activePairId && pairError.pairId === activePairId) {
+      clearGenTimeout();
       setPairingErrorMsg(pairError.message);
+      setPairingErrorRef('wifi-timeout');
       setPairingStep('error');
     }
-  }, [pairError, activePairId]);
+  }, [pairError, activePairId, clearGenTimeout]);
 
   const me = room.players.find((p) => p.id === selfId);
   const allColorsLocked =
@@ -141,32 +160,102 @@ export function LobbyScreen({
 
   const startAddFriend = useCallback(async () => {
     if (!onCreateLanOffer) return;
+    const runId = ++pairingRunIdRef.current;
+    clearGenTimeout();
+
     if (activePairId) {
       onCancelLanOffer?.(activePairId);
     }
+    setActivePairId(null);
+    setOfferCode('');
+    setQrDataUrl('');
     setPairingErrorMsg(null);
+    setPairingErrorRef(null);
     setPasteOpen(false);
     setPasteValue('');
     setPasteError(null);
     setCopiedOffer(false);
     setPairingStep('generating');
 
+    // Hard 6-second safety cap so UI can never stay stuck on "Preparing Wi-Fi QR..."
+    genTimeoutRef.current = window.setTimeout(() => {
+      genTimeoutRef.current = null;
+      if (pairingRunIdRef.current !== runId) return;
+      pairingRunIdRef.current += 1;
+      onCancelLanOffer?.();
+      setPairingErrorMsg('Could not prepare Wi-Fi QR in time. Tap Retry QR.');
+      setPairingErrorRef('offer-timeout');
+      setPairingStep('error');
+    }, 6000);
+
+    let pairId = '';
+    let code = '';
+
     try {
-      const { pairId, code } = await onCreateLanOffer();
+      const created = await onCreateLanOffer();
+      if (pairingRunIdRef.current !== runId) {
+        onCancelLanOffer?.(created.pairId);
+        return;
+      }
+      pairId = created.pairId;
+      code = created.code;
+
+      if (!code || code.trim().length < 20) {
+        clearGenTimeout();
+        onCancelLanOffer?.(pairId);
+        setPairingErrorMsg('Could not encode Wi-Fi pairing code. Tap Retry QR.');
+        setPairingErrorRef('encode-fail');
+        setPairingStep('error');
+        return;
+      }
+
       setActivePairId(pairId);
       setOfferCode(code);
-      setPairingStep('show-offer');
     } catch (err) {
+      clearGenTimeout();
+      if (pairingRunIdRef.current !== runId) return;
+      const errRef = (err as { refCode?: string } | null)?.refCode ?? 'offer-timeout';
       setPairingErrorMsg(
         err instanceof Error
           ? err.message
-          : 'Could not generate Wi-Fi QR code. Try again.'
+          : 'Could not generate Wi-Fi QR code. Tap Retry QR.'
       );
+      setPairingErrorRef(errRef);
+      setPairingStep('error');
+      return;
+    }
+
+    try {
+      const dataUrl = await QRCode.toDataURL(code, {
+        errorCorrectionLevel: 'L',
+        margin: 2,
+        width: 260,
+        color: {
+          dark: '#0D0D0F',
+          light: '#FFFFFF',
+        },
+      });
+      if (pairingRunIdRef.current !== runId) return;
+      if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+        throw new Error('Empty QR image');
+      }
+      clearGenTimeout();
+      setQrDataUrl(dataUrl);
+      setPairingStep('show-offer');
+    } catch {
+      clearGenTimeout();
+      if (pairingRunIdRef.current !== runId) return;
+      setPairingErrorMsg(
+        'Could not render QR image. Use Copy code below or tap Retry QR.'
+      );
+      setPairingErrorRef('qr-fail');
       setPairingStep('error');
     }
-  }, [activePairId, onCancelLanOffer, onCreateLanOffer]);
+  }, [activePairId, clearGenTimeout, onCancelLanOffer, onCreateLanOffer]);
 
   const handleCancelPairing = useCallback(() => {
+    pairingRunIdRef.current += 1;
+    clearGenTimeout();
     if (activePairId) {
       onCancelLanOffer?.(activePairId);
     } else {
@@ -175,11 +264,13 @@ export function LobbyScreen({
     setPairingStep('idle');
     setActivePairId(null);
     setOfferCode('');
+    setQrDataUrl('');
     setPairingErrorMsg(null);
+    setPairingErrorRef(null);
     setPasteOpen(false);
     setPasteValue('');
     setPasteError(null);
-  }, [activePairId, onCancelLanOffer]);
+  }, [activePairId, clearGenTimeout, onCancelLanOffer]);
 
   const handleAcceptAnswerCode = useCallback(
     async (raw: string) => {
@@ -331,10 +422,10 @@ export function LobbyScreen({
                     1. Friend scans this QR
                   </p>
 
-                  <QrCanvas
-                    value={offerCode}
-                    size={248}
-                    label="Host Wi-Fi room QR code"
+                  <img
+                    src={qrDataUrl}
+                    alt="Wi-Fi room QR"
+                    className="mx-auto block h-auto w-full max-w-[260px] bg-white p-1"
                   />
 
                   <button
@@ -422,20 +513,34 @@ export function LobbyScreen({
                     className="w-full break-words text-[13px] font-medium leading-relaxed text-[#C81E2B]"
                     role="alert"
                   >
-                    {pairingErrorMsg}
+                    <span>{pairingErrorMsg}</span>
+                    {pairingErrorRef && (
+                      <span className="ml-1.5 inline-block font-mono text-[11px] font-normal text-[#8B8E96]">
+                        Ref: {pairingErrorRef}
+                      </span>
+                    )}
                   </p>
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
                     <button
                       type="button"
                       onClick={() => void startAddFriend()}
-                      className="h-11 flex-1 rounded-[6px] bg-[#0D0D0F] px-4 text-[13px] font-bold text-white transition-transform active:scale-[0.985]"
+                      className="h-11 flex-1 basis-[140px] rounded-[6px] bg-[#0D0D0F] px-4 text-[13px] font-bold text-white transition-transform active:scale-[0.985]"
                     >
-                      Try Again
+                      Retry QR
                     </button>
+                    {offerCode && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyOffer()}
+                        className="h-11 shrink-0 px-2 text-[13px] font-semibold text-[#0D0D0F] underline underline-offset-4"
+                      >
+                        {copiedOffer ? 'Copied' : 'Copy code'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleCancelPairing}
-                      className="h-11 shrink-0 px-3 text-[13px] font-medium text-[#5D6068] underline underline-offset-4"
+                      className="h-11 shrink-0 px-2 text-[13px] font-medium text-[#5D6068] underline underline-offset-4"
                     >
                       Cancel
                     </button>

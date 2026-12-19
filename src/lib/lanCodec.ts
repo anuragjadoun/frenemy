@@ -14,6 +14,26 @@ const OFFER_DEFLATE_PREFIX = 'FL1:';
 const ANSWER_DEFLATE_PREFIX = 'FA1:';
 const OFFER_RAW_PREFIX = 'FL0:';
 const ANSWER_RAW_PREFIX = 'FA0:';
+const STREAM_TIMEOUT_MS = 1000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => {
+      reject(new Error('stream-timeout'));
+    }, timeoutMs);
+
+    promise.then(
+      (value) => {
+        globalThis.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        globalThis.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = '';
@@ -37,39 +57,47 @@ function base64UrlToBytes(b64url: string): Uint8Array {
 }
 
 function normalizeSdpForEncode(sdp: string): string {
-  return sdp
-    .replace(/\r?\n/g, '\r\n')
-    .split('\r\n')
-    .filter((line) => line.trim().length > 0)
-    .join('\r\n') + '\r\n';
+  return (
+    sdp
+      .replace(/\r?\n/g, '\r\n')
+      .split('\r\n')
+      .filter((line) => line.trim().length > 0)
+      .join('\r\n') + '\r\n'
+  );
 }
 
 function hasDeflateRaw(): boolean {
   return (
     typeof CompressionStream === 'function' &&
-    typeof DecompressionStream === 'function'
+    typeof DecompressionStream === 'function' &&
+    typeof Blob === 'function' &&
+    typeof Response === 'function'
   );
 }
 
 async function compressDeflateRaw(input: Uint8Array): Promise<Uint8Array> {
-  const stream = new CompressionStream('deflate-raw');
-  const writer = stream.writable.getWriter();
   const safeCopy = new Uint8Array(input.byteLength);
   safeCopy.set(input);
-  await writer.write(safeCopy);
-  await writer.close();
-  const buffer = await new Response(stream.readable).arrayBuffer();
+  const stream = new Blob([safeCopy])
+    .stream()
+    .pipeThrough(new CompressionStream('deflate-raw'));
+  const buffer = await withTimeout(
+    new Response(stream).arrayBuffer(),
+    STREAM_TIMEOUT_MS
+  );
   return new Uint8Array(buffer);
 }
 
 async function decompressDeflateRaw(input: Uint8Array): Promise<Uint8Array> {
-  const stream = new DecompressionStream('deflate-raw');
-  const writer = stream.writable.getWriter();
   const safeCopy = new Uint8Array(input.byteLength);
   safeCopy.set(input);
-  await writer.write(safeCopy);
-  await writer.close();
-  const buffer = await new Response(stream.readable).arrayBuffer();
+  const stream = new Blob([safeCopy])
+    .stream()
+    .pipeThrough(new DecompressionStream('deflate-raw'));
+  const buffer = await withTimeout(
+    new Response(stream).arrayBuffer(),
+    STREAM_TIMEOUT_MS
+  );
   return new Uint8Array(buffer);
 }
 
@@ -102,11 +130,13 @@ export async function encodeLanCode(
   if (hasDeflateRaw()) {
     try {
       const compressed = await compressDeflateRaw(jsonBytes);
-      const prefix =
-        type === 'offer' ? OFFER_DEFLATE_PREFIX : ANSWER_DEFLATE_PREFIX;
-      return `${prefix}${bytesToBase64Url(compressed)}`;
+      if (compressed.byteLength > 0) {
+        const prefix =
+          type === 'offer' ? OFFER_DEFLATE_PREFIX : ANSWER_DEFLATE_PREFIX;
+        return `${prefix}${bytesToBase64Url(compressed)}`;
+      }
     } catch {
-      // Fall back cleanly to UTF-8 base64 if browser stream compression throws
+      // Fall back cleanly to UTF-8 URL-safe base64 if deflate-raw fails or times out
     }
   }
 
